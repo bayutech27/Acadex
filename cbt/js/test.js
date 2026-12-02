@@ -16,6 +16,12 @@
 //  - initializeTest() is now async to await the subject fetch. All other
 //    behaviour (anti-cheat, submission, results, solutions) is preserved
 //    exactly as before.
+//
+// SOLUTION MODAL EXIT FIX:
+//  - After submission, when the student is on the Detailed Solutions modal,
+//    the top "X" close button, the backdrop click, the browser/hardware
+//    back button (popstate), and Escape now all redirect straight to the
+//    dashboard — never back to the test/question page.
 
 import { auth, db } from '../../js/firebase-config.js';
 import {
@@ -1392,6 +1398,21 @@ function addSolutionButton() {
     else modalButtons.appendChild(solutionBtn);
 }
 
+// =============================================
+// SOLUTION MODAL EXIT — ALWAYS GO TO DASHBOARD
+// =============================================
+// When the student is on the Detailed Solutions modal, browser/hardware
+// back navigation must send them straight to the dashboard, never back
+// to the test/question page. We push a history entry when the modal
+// opens, then trap popstate while the modal is visible.
+function handleSolutionModalPopState() {
+    const modalEl = document.getElementById('solutionModal');
+    if (modalEl && modalEl.style.display === 'flex') {
+        goToDashboard();
+    }
+}
+window.addEventListener('popstate', handleSolutionModalPopState);
+
 function showSolutionsModal(questions, userAnswers) {
     const modal = document.getElementById('solutionModal');
     const modalBody = document.getElementById('solutionModalBody');
@@ -1436,9 +1457,21 @@ function showSolutionsModal(questions, userAnswers) {
     backDiv.appendChild(backBtn);
     modalBody.appendChild(backDiv);
     modal.style.display = 'flex';
+
+    // Arm the browser/hardware back button: pressing back while this modal
+    // is open must land on the dashboard, not the test page.
+    try {
+        history.pushState({ acadexSolutionModal: true }, '', location.href);
+    } catch (e) {
+        console.warn('history.pushState failed:', e);
+    }
+
+    // Top "X" close button → dashboard (never reveal the test page).
     const closeBtn = document.getElementById('closeSolutionModal');
-    if (closeBtn) closeBtn.onclick = function () { modal.style.display = 'none'; };
-    modal.onclick = function (e) { if (e.target === modal) modal.style.display = 'none'; };
+    if (closeBtn) closeBtn.onclick = goToDashboard;
+
+    // Clicking the backdrop also sends the student to the dashboard.
+    modal.onclick = function (e) { if (e.target === modal) goToDashboard(); };
 }
 
 function createSolutionItem(question, userAnswer, displayNumber) {
@@ -1497,6 +1530,17 @@ function goToDashboard() {
 }
 
 function handleKeyboardNavigation(e) {
+    // While the Detailed Solutions modal is open, trap keyboard focus on
+    // it: Escape → dashboard, and block test-page shortcuts behind it.
+    const solutionModalEl = document.getElementById('solutionModal');
+    if (solutionModalEl && solutionModalEl.style.display === 'flex') {
+        if (e.key === 'Escape') {
+            e.preventDefault();
+            goToDashboard();
+        }
+        return;
+    }
+
     if (submitModal.style.display === 'flex' || resultsModal.style.display === 'flex') {
         if (e.key === 'Escape') { hideSubmitModal(); resultsModal.style.display = 'none'; }
         return;
