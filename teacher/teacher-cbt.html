@@ -205,6 +205,53 @@
     }
 
     /* ============================================================
+       Load-more button (vivid, large, centered)
+       ============================================================ */
+    .load-more-container {
+      display: flex;
+      justify-content: center;
+      padding: 22px 8px 8px;
+    }
+    .load-more-btn {
+      background: linear-gradient(135deg, var(--ios-blue), var(--ios-indigo));
+      color: #ffffff;
+      border: none;
+      padding: 14px 36px;
+      border-radius: 999px;
+      font-size: 1rem;
+      font-weight: 700;
+      font-family: inherit;
+      letter-spacing: -0.01em;
+      cursor: pointer;
+      box-shadow: 0 6px 20px rgba(0, 122, 255, 0.35);
+      transition: transform 0.15s var(--ios-smooth), box-shadow 0.2s ease, filter 0.15s ease;
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 220px;
+      justify-content: center;
+    }
+    .load-more-btn:hover {
+      filter: brightness(1.08);
+      transform: translateY(-2px);
+      box-shadow: 0 10px 28px rgba(0, 122, 255, 0.45);
+    }
+    .load-more-btn:active {
+      transform: scale(0.97);
+    }
+    .load-more-btn i {
+      font-size: 1rem;
+    }
+
+    /* Row number column */
+    .row-number {
+      font-weight: 600;
+      color: var(--ios-label-secondary);
+      font-variant-numeric: tabular-nums;
+      width: 44px;
+    }
+
+    /* ============================================================
        Modal
        ============================================================ */
     .modal {
@@ -482,14 +529,13 @@
 
     .scores-results {
       margin-top: 0.5rem;
-      overflow-x: auto;
-      -webkit-overflow-scrolling: touch;
       border-radius: var(--ios-radius-lg);
       border: 1px solid var(--ios-separator);
+      overflow: hidden;
     }
     .scores-table {
       width: 100%;
-      min-width: 700px;
+      min-width: 900px;
       border-collapse: collapse;
       font-size: 0.85rem;
       background: var(--ios-bg-elevated);
@@ -541,8 +587,8 @@
       gap: 1rem;
       background: var(--ios-bg);
       padding: 0.85rem 1rem;
-      border-radius: var(--ios-radius);
-      margin-bottom: 1rem;
+      border-radius: var(--ios-radius) var(--ios-radius) 0 0;
+      border-bottom: 1px solid var(--ios-separator);
     }
     .scores-summary-stat {
       display: flex;
@@ -713,7 +759,7 @@
       </div>
       <div id="testsTableWrapper"><p class="no-data-msg"><i class="fas fa-spinner fa-spin"></i> Loading tests…</p></div>
 
-      <!-- ===== Assigned Students CBT Scores Section (session/term filters) ===== -->
+      <!-- ===== Assigned Students CBT Scores Section (session/term/type filters) ===== -->
       <div class="cbt-scores-section">
         <h2><i class="fas fa-chart-line"></i> Assigned Students CBT Scores</h2>
         <div class="scores-filters">
@@ -727,6 +773,15 @@
             <label>Select Subject</label>
             <select id="scoresSubjectSelect">
               <option value="">-- Loading subjects --</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label>Type</label>
+            <select id="scoresTypeSelect">
+              <option value="">-- Select Type --</option>
+              <option value="Quiz">Quiz</option>
+              <option value="Test">Test</option>
+              <option value="Exam">Exam</option>
             </select>
           </div>
           <div class="form-group">
@@ -797,13 +852,6 @@
 </div>
 
 <!-- ===================== SCRIPTS ===================== -->
-<!-- NEW: overlay loader (faint transparent variant for sub-pages).
-     teacher-cbt.js self-initializes and doesn't export an init function,
-     so we detect completion via the `#testsTableWrapper` loading marker:
-     once the "Loading tests…" text is replaced by real content (or the
-     empty state / error message), we hide the overlay.
-     A 15-second failsafe covers any path that never clears the marker
-     (e.g. auth failure → redirect, teacher with no classes, etc.). -->
 <script type="module">
   import { showOverlayLoader, hideOverlayLoader } from '../js/loading.js';
 
