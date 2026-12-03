@@ -10,7 +10,7 @@
 //      instead of the auth-account-derived userName stored on each test_results document.
 //
 // ============================================================================
-// RESTART FIX (this revision):
+// RESTART FIX:
 //   Previously, when a teacher clicked "Start" on an already-expired CBT, every
 //   student who had submitted the *previous* run was still blocked because the
 //   per-student `cbt_submissions/{cbtId}_{studentId}` markers persisted forever.
@@ -19,6 +19,16 @@
 //   Start path clears markers — natural expiry and early End leave them intact.
 //   The fix is contained in `startTest()` + new `clearSubmissionMarkers()`;
 //   no changes are required in test.js or cbt.js. See inline comments.
+//
+// ============================================================================
+// SCORES / PAGINATION / TYPE FILTER UPDATE (this revision):
+//   - Added a "Type" filter (Quiz / Test / Exam) to the CBT Scores form.
+//   - Scores table now shows a "#" row number column and a "Type" column.
+//   - Students are sorted alphabetically before render (case-insensitive).
+//   - CBT list is sorted newest-first; only the 5 latest are shown initially,
+//     with a large "Load more" button revealing 5 more per click.
+//   - Scores table caps at 20 rows initially, with a large "Load more" button
+//     revealing 20 more per click. Both reset on each fresh fetch.
 // ============================================================================
 
 import * as service from './service.js';
@@ -52,6 +62,11 @@ let teacherData = null;
 // NEW: Whether CBT features are allowed (school subscription active)
 let cbtAccessEnabled = false;
 
+// NEW: Pagination — assigned CBT tests table (5 latest by default)
+const TESTS_INITIAL_LIMIT = 5;
+const TESTS_LOAD_MORE_INCREMENT = 5;
+let testsDisplayLimit = TESTS_INITIAL_LIMIT;
+
 // ==============================
 // DOM REFERENCES (existing CBT)
 // ==============================
@@ -78,10 +93,11 @@ const csvStatusMsg     = document.getElementById('csvStatusMsg');
 const pendingQuestionsCount = document.getElementById('pendingQuestionsCount');
 
 // ==============================
-// NEW: DOM references for Scores Section (session/term selects)
+// NEW: DOM references for Scores Section (session/term/type selects)
 // ==============================
 const scoresClassSelect   = document.getElementById('scoresClassSelect');
 const scoresSubjectSelect = document.getElementById('scoresSubjectSelect');
+const scoresTypeSelect    = document.getElementById('scoresTypeSelect');
 const scoresSessionSelect = document.getElementById('scoresSessionSelect');
 const scoresTermSelect    = document.getElementById('scoresTermSelect');
 const getScoresBtn        = document.getElementById('getScoresBtn');
@@ -109,6 +125,21 @@ function getStatusBadge(status) {
     expired : '<span class="status-badge status-expired">Expired</span>',
   };
   return map[status] || `<span class="status-badge">${escapeHtml(status)}</span>`;
+}
+
+// NEW: safely extract a millisecond timestamp from a CBT test's createdAt
+// (Firestore Timestamp, JS Date, ISO string, or missing → 0).
+function getTestCreatedAtMs(t) {
+  if (!t || !t.createdAt) return 0;
+  const c = t.createdAt;
+  if (typeof c.toDate === 'function') return c.toDate().getTime() || 0;
+  if (typeof c.seconds === 'number') return c.seconds * 1000;
+  if (c instanceof Date) return c.getTime() || 0;
+  if (typeof c === 'string') {
+    const parsed = new Date(c).getTime();
+    return isNaN(parsed) ? 0 : parsed;
+  }
+  return 0;
 }
 
 // ==============================
@@ -263,7 +294,8 @@ function subscribeToTests() {
 }
 
 // ==============================
-// RENDER TESTS TABLE (unchanged)
+// RENDER TESTS TABLE
+// NEW: sort newest-first, cap at testsDisplayLimit, Load-more button.
 // ==============================
 function renderTestsTable(testList) {
   if (!testsTableWrapper) return;
@@ -272,7 +304,14 @@ function renderTestsTable(testList) {
     return;
   }
 
-  const rows = testList.map(t => `
+  // Sort newest-first (createdAt desc). Missing timestamps fall back to 0.
+  const sorted = [...testList].sort((a, b) => getTestCreatedAtMs(b) - getTestCreatedAtMs(a));
+
+  const total   = sorted.length;
+  const visible = sorted.slice(0, testsDisplayLimit);
+  const hasMore = total > testsDisplayLimit;
+
+  const rows = visible.map(t => `
     <tr data-id="${t.id}">
       <td data-label="Type">${escapeHtml(t.type || '—')}</td>
       <td data-label="Subject">${escapeHtml(t.subjectName || t.subjectId || '—')}</td>
@@ -292,6 +331,14 @@ function renderTestsTable(testList) {
       </tr>
   `).join('');
 
+  const loadMoreHtml = hasMore
+    ? `<div class="load-more-container">
+         <button type="button" class="load-more-btn" id="testsLoadMoreBtn">
+           <i class="fas fa-chevron-down"></i> Load more
+         </button>
+       </div>`
+    : '';
+
   testsTableWrapper.innerHTML = `
     <div class="table-scroll-wrapper">
       <table class="cbt-table" id="cbtTable">
@@ -303,7 +350,8 @@ function renderTestsTable(testList) {
         </thead>
         <tbody>${rows}</tbody>
       </table>
-    </div>`;
+    </div>
+    ${loadMoreHtml}`;
 
   testsTableWrapper.querySelectorAll('.btn-edit').forEach(btn =>
     btn.addEventListener('click', () => openEditModal(btn.dataset.id)));
@@ -313,6 +361,16 @@ function renderTestsTable(testList) {
     btn.addEventListener('click', () => endTest(btn.dataset.id)));
   testsTableWrapper.querySelectorAll('.btn-delete').forEach(btn =>
     btn.addEventListener('click', () => confirmDeleteTest(btn.dataset.id)));
+
+  if (hasMore) {
+    const loadMoreBtn = document.getElementById('testsLoadMoreBtn');
+    if (loadMoreBtn) {
+      loadMoreBtn.addEventListener('click', () => {
+        testsDisplayLimit += TESTS_LOAD_MORE_INCREMENT;
+        renderTestsTable(tests);
+      });
+    }
+  }
 }
 
 // ==============================
@@ -971,6 +1029,7 @@ async function loadSchoolInfo() {
 const cbtScoresModule = (() => {
   const classFilterEl   = () => document.getElementById('scoresClassSelect');
   const subjectFilterEl = () => document.getElementById('scoresSubjectSelect');
+  const typeFilterEl    = () => document.getElementById('scoresTypeSelect');
   const sessionFilterEl = () => document.getElementById('scoresSessionSelect');
   const termFilterEl    = () => document.getElementById('scoresTermSelect');
   const getScoresBtn    = () => document.getElementById('getScoresBtn');
@@ -988,6 +1047,19 @@ const cbtScoresModule = (() => {
   let _resultsCacheKey = null;
   let _resultsCacheTs = 0;
   let _resultsCacheData = null;
+
+  // NEW: scores table state (pagination + row construction)
+  const SCORES_INITIAL_LIMIT = 20;
+  const SCORES_LOAD_MORE_INCREMENT = 20;
+  let _scoresDisplayLimit = SCORES_INITIAL_LIMIT;
+  let _scoresFlatRows = [];          // flattened sorted rows (one per attempt)
+  let _scoresGrouped = new Map();    // studentId -> { studentName, attempts[] }
+  let _scoresTotalResults = 0;
+  let _scoresClassName = '';
+  let _scoresSubjectName = '';
+  let _scoresSelectedType = '';
+  let _scoresSessionLabel = '';
+  let _scoresTermLabel = '';
 
   function _formatDate(val) {
     if (!val) return '—';
@@ -1025,7 +1097,7 @@ const cbtScoresModule = (() => {
     } catch (err) { console.warn(err); return []; }
   }
 
-  // NEW: builds the Session/Term filter options from data already in memory
+  // Builds the Session/Term filter options from data already in memory
   // (module-level `tests` array + academic calendar). Makes ZERO Firestore reads.
   function _fetchDistinctSessionsAndTerms() {
     const sessionsSet = new Set();
@@ -1059,7 +1131,7 @@ const cbtScoresModule = (() => {
     return { sessions, terms: orderedTerms };
   }
 
-  // NEW: rebuild only the Session and Term <select> options.
+  // Rebuild only the Session and Term <select> options.
   // Called from the subscribeToTests callback once `tests` has loaded.
   // Makes ZERO Firestore reads.
   function refreshSessionTerm() {
@@ -1105,7 +1177,7 @@ const cbtScoresModule = (() => {
       _fetchAssignedSubjects()
     ]);
 
-    // NEW: sessions/terms now come from in-memory data only — no Firestore reads.
+    // Sessions/terms now come from in-memory data only — no Firestore reads.
     const sessionTermData = _fetchDistinctSessionsAndTerms();
 
     _teacherClasses = classes;
@@ -1117,17 +1189,28 @@ const cbtScoresModule = (() => {
     subjectEl.innerHTML = '<option value="">— Select Subject —</option>' + (subjects.length ? subjects.map(s => `<option value="${s.id}">${escapeHtml(s.name)}</option>`).join('') : '<option value="" disabled>No subjects assigned</option>');
     sessionEl.innerHTML = '<option value="">— Select Session —</option>' + (_distinctSessions.length ? _distinctSessions.map(s => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`).join('') : '<option value="" disabled>No sessions found</option>');
     termEl.innerHTML = '<option value="">— Select Term —</option>' + (_distinctTerms.length ? _distinctTerms.map(t => `<option value="${escapeHtml(t)}">${escapeHtml(t)}</option>`).join('') : '<option value="" disabled>No terms found</option>');
+    // Type select is static — no dynamic population needed.
+  }
+
+  // NEW: helper — case-insensitive match of a CBT's type against the selected type.
+  function _testMatchesType(t, selectedType) {
+    if (!selectedType) return true;
+    const want = String(selectedType).toLowerCase();
+    const have = String((t && t.type) || '').toLowerCase();
+    return have === want;
   }
 
   // FIX 2: query test_results only for the teacher's own tests that match
-  // this class/subject/session/term. Uses `cbtId in [<=10]` chunks scoped
+  // this class/subject/type/session/term. Uses `cbtId in [<=10]` chunks scoped
   // by schoolId. 60-second in-memory reuse prevents repeat-click cost.
-  async function _queryTestResults(classId, subjectId, selectedSession, selectedTerm) {
+  // NEW: results are tagged with the originating test's `type` so the table
+  // can display a Type column without another lookup.
+  async function _queryTestResults(classId, subjectId, selectedSession, selectedTerm, selectedType) {
     const selectedSubject = _teacherSubjects.find(s => s.id === subjectId);
     const subjectName = selectedSubject ? selectedSubject.name : null;
     if (!subjectName) return [];
 
-    const cacheKey = classId + '|' + subjectId + '|' + selectedSession + '|' + selectedTerm;
+    const cacheKey = classId + '|' + subjectId + '|' + selectedSession + '|' + selectedTerm + '|' + (selectedType || '');
     const now = Date.now();
     if (_resultsCacheKey === cacheKey &&
         (now - _resultsCacheTs) < RESULTS_REUSE_MS &&
@@ -1135,13 +1218,14 @@ const cbtScoresModule = (() => {
       return _resultsCacheData;
     }
 
-    // Find the teacher's own tests that match this class + subject + session + term.
+    // Find the teacher's own tests that match this class + subject + type + session + term.
     const matchingTests = (Array.isArray(tests) ? tests : []).filter(t =>
       t &&
       t.classId === classId &&
       t.subjectId === subjectId &&
       t.session === selectedSession &&
-      t.term === selectedTerm
+      t.term === selectedTerm &&
+      _testMatchesType(t, selectedType)
     );
     const cbtIds = matchingTests.map(t => t.id).filter(Boolean);
 
@@ -1152,6 +1236,10 @@ const cbtScoresModule = (() => {
       return [];
     }
 
+    // Map each CBT id to its type so we can tag results.
+    const typeByCbtId = new Map();
+    matchingTests.forEach(t => typeByCbtId.set(t.id, t.type || '—'));
+
     const allResults = [];
     for (let i = 0; i < cbtIds.length; i += 10) {
       const chunk = cbtIds.slice(i, i + 10);
@@ -1161,7 +1249,15 @@ const cbtScoresModule = (() => {
         where('cbtId', 'in', chunk)
       );
       const snapshot = await getDocs(q);
-      snapshot.docs.forEach(d => allResults.push({ id: d.id, ...d.data() }));
+      snapshot.docs.forEach(d => {
+        const data = d.data() || {};
+        const cbtId = data.cbtId;
+        allResults.push({
+          id: d.id,
+          ...data,
+          type: typeByCbtId.get(cbtId) || '—'
+        });
+      });
     }
 
     _resultsCacheKey = cacheKey;
@@ -1175,6 +1271,7 @@ const cbtScoresModule = (() => {
   // replacing per-ID student reads. Inactive/graduated students are not
   // in the active roster and correctly fall back to the stored
   // userName/studentName on the result, then 'Unknown Student'.
+  // NEW: each attempt now also carries its CBT `type` for the new column.
   async function _groupByStudent(results, classId) {
     const map = new Map();
     for (const r of results) {
@@ -1192,7 +1289,8 @@ const cbtScoresModule = (() => {
         percentage: percentage,
         completedAt: r.completedAt || null,
         session: r.session || '',
-        term: r.term || ''
+        term: r.term || '',
+        type: r.type || '—'
       });
     }
 
@@ -1228,32 +1326,127 @@ const cbtScoresModule = (() => {
     return map;
   }
 
-  function _renderTable(grouped, totalResults, className, subjectName) {
+  // NEW: flattens grouped rows into a single array sorted alphabetically by
+  // student name. Each attempt per student becomes its own row (numbered
+  // sequentially). Pagination operates on this flat list.
+  function _buildFlatRows(grouped) {
+    const sortedStudents = Array.from(grouped.entries()).sort((a, b) => {
+      const na = String(a[1].studentName || '').toLowerCase();
+      const nb = String(b[1].studentName || '').toLowerCase();
+      return na.localeCompare(nb);
+    });
+
+    const flat = [];
+    for (const [, data] of sortedStudents) {
+      for (const att of data.attempts) {
+        flat.push({
+          studentName: data.studentName || 'Unknown Student',
+          type: att.type || '—',
+          rawScore: att.rawScore,
+          total: att.total,
+          percentage: att.percentage,
+          completedAt: att.completedAt,
+          session: att.session,
+          term: att.term
+        });
+      }
+    }
+    return flat;
+  }
+
+  // Renders the currently visible window (0.._scoresDisplayLimit) of the
+  // flat rows. Called from _renderTable (initial) and from the Load-more
+  // click (incremental).
+  function _renderScoresResultView() {
     const el = resultsEl();
     if (!el) return;
-    let html = `<div class="table-scroll-wrapper"><table class="cbt-table scores-table">
-      <thead><tr><th>Student Name</th><th>Score</th><th>Total</th><th>Percentage</th><th>Date</th><th>Session</th><th>Term</th></tr></thead><tbody>`;
-    for (const [, data] of grouped) {
-      data.attempts.forEach(att => {
-        const pctDisplay = att.percentage != null ? `${att.percentage}%` : '—';
-        html += `<tr>
-          <td>${escapeHtml(data.studentName)}</td>
-          <td class="score-highlight">${att.rawScore}</td>
-          <td>${att.total}</td>
-          <td><span class="percentage-badge">${pctDisplay}</span></td>
-          <td>${_formatDate(att.completedAt)}</td>
-          <td>${escapeHtml(att.session || '—')}</td>
-          <td>${escapeHtml(att.term || '—')}</td>
-        </tr>`;
-      });
+
+    const totalRows = _scoresFlatRows.length;
+    const visible = _scoresFlatRows.slice(0, _scoresDisplayLimit);
+    const hasMore = totalRows > _scoresDisplayLimit;
+
+    const bodyRows = visible.map((row, i) => {
+      const pctDisplay = row.percentage != null ? `${row.percentage}%` : '—';
+      return `<tr>
+        <td class="row-number">${i + 1}</td>
+        <td>${escapeHtml(row.studentName)}</td>
+        <td>${escapeHtml(row.type)}</td>
+        <td class="score-highlight">${row.rawScore}</td>
+        <td>${row.total}</td>
+        <td><span class="percentage-badge">${pctDisplay}</span></td>
+        <td>${_formatDate(row.completedAt)}</td>
+        <td>${escapeHtml(row.session || '—')}</td>
+        <td>${escapeHtml(row.term || '—')}</td>
+      </tr>`;
+    }).join('');
+
+    const loadMoreHtml = hasMore
+      ? `<div class="load-more-container">
+           <button type="button" class="load-more-btn" id="scoresLoadMoreBtn">
+             <i class="fas fa-chevron-down"></i> Load 20 more
+           </button>
+         </div>`
+      : '';
+
+    el.innerHTML = `
+      <div class="scores-summary-bar">
+        <div class="scores-summary-stat"><span class="stat-label">Class</span><span class="stat-value">${escapeHtml(_scoresClassName)}</span></div>
+        <div class="scores-summary-stat"><span class="stat-label">Subject</span><span class="stat-value">${escapeHtml(_scoresSubjectName)}</span></div>
+        <div class="scores-summary-stat"><span class="stat-label">Type</span><span class="stat-value">${escapeHtml(_scoresSelectedType || '—')}</span></div>
+        <div class="scores-summary-stat"><span class="stat-label">Session</span><span class="stat-value">${escapeHtml(_scoresSessionLabel || '—')}</span></div>
+        <div class="scores-summary-stat"><span class="stat-label">Term</span><span class="stat-value">${escapeHtml(_scoresTermLabel || '—')}</span></div>
+        <div class="scores-summary-stat"><span class="stat-label">Students</span><span class="stat-value">${_scoresGrouped.size}</span></div>
+        <div class="scores-summary-stat"><span class="stat-label">Attempts</span><span class="stat-value">${_scoresTotalResults}</span></div>
+      </div>
+      <div class="table-scroll-wrapper">
+        <table class="cbt-table scores-table">
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Student Name</th>
+              <th>Type</th>
+              <th>Score</th>
+              <th>Total</th>
+              <th>Percentage</th>
+              <th>Date</th>
+              <th>Session</th>
+              <th>Term</th>
+            </tr>
+          </thead>
+          <tbody>${bodyRows}</tbody>
+        </table>
+      </div>
+      ${loadMoreHtml}
+    `;
+
+    if (hasMore) {
+      const btn = document.getElementById('scoresLoadMoreBtn');
+      if (btn) {
+        btn.addEventListener('click', () => {
+          _scoresDisplayLimit += SCORES_LOAD_MORE_INCREMENT;
+          _renderScoresResultView();
+        });
+      }
     }
-    html += `</tbody></tr></div>`;
-    el.innerHTML = `<div class="scores-summary-bar">
-      <div class="scores-summary-stat"><span class="stat-label">Class</span><span class="stat-value">${escapeHtml(className)}</span></div>
-      <div class="scores-summary-stat"><span class="stat-label">Subject</span><span class="stat-value">${escapeHtml(subjectName)}</span></div>
-      <div class="scores-summary-stat"><span class="stat-label">Students</span><span class="stat-value">${grouped.size}</span></div>
-      <div class="scores-summary-stat"><span class="stat-label">Attempts</span><span class="stat-value">${totalResults}</span></div>
-    </div>${html}`;
+  }
+
+  // Initial scores render — captures state, resets limit to 20, then draws.
+  function _renderTable(grouped, totalResults, className, subjectName, selectedType, sessionLabel, termLabel) {
+    const el = resultsEl();
+    if (!el) return;
+
+    // Stash the state so the Load-more button can re-render without re-fetching.
+    _scoresGrouped = grouped;
+    _scoresTotalResults = totalResults;
+    _scoresClassName = className;
+    _scoresSubjectName = subjectName;
+    _scoresSelectedType = selectedType || '';
+    _scoresSessionLabel = sessionLabel || '';
+    _scoresTermLabel = termLabel || '';
+
+    _scoresFlatRows = _buildFlatRows(grouped);
+    _scoresDisplayLimit = SCORES_INITIAL_LIMIT; // reset on each fresh fetch
+    _renderScoresResultView();
   }
 
   async function handleGetScores() {
@@ -1261,18 +1454,24 @@ const cbtScoresModule = (() => {
     if (_isFetching) return;
     const classEl = classFilterEl();
     const subjectEl = subjectFilterEl();
+    const typeEl = typeFilterEl();
     const sessionEl = sessionFilterEl();
     const termEl = termFilterEl();
     const btn = getScoresBtn();
-    if (!classEl || !subjectEl || !sessionEl || !termEl) return;
+    if (!classEl || !subjectEl || !typeEl || !sessionEl || !termEl) return;
 
     const classId = classEl.value;
     const subjectId = subjectEl.value;
+    const selectedType = typeEl.value;
     const selectedSession = sessionEl.value;
     const selectedTerm = termEl.value;
 
     if (!classId || !subjectId) {
       toast.error('Please select a class and subject.');
+      return;
+    }
+    if (!selectedType) {
+      toast.error('Please select a type (Quiz, Test, or Exam).');
       return;
     }
     if (!selectedSession || !selectedTerm) {
@@ -1289,17 +1488,17 @@ const cbtScoresModule = (() => {
 
     _isFetching = true;
     if (btn) btn.disabled = true;
-    _setResultsState('loading', `Fetching CBT scores for ${selectedSession} - ${selectedTerm}…`);
+    _setResultsState('loading', `Fetching ${selectedType} CBT scores for ${selectedSession} - ${selectedTerm}…`);
     showLoader();
 
     try {
-      const results = await _queryTestResults(classId, subjectId, selectedSession, selectedTerm);
+      const results = await _queryTestResults(classId, subjectId, selectedSession, selectedTerm, selectedType);
       if (results.length === 0) {
-        _setResultsState('empty', `No CBT scores found for ${className} · ${subjectName} during ${selectedSession} ${selectedTerm}.`);
+        _setResultsState('empty', `No ${selectedType} CBT scores found for ${className} · ${subjectName} during ${selectedSession} ${selectedTerm}.`);
       } else {
         // FIX 3: classId passed so _groupByStudent uses the cached roster.
         const grouped = await _groupByStudent(results, classId);
-        _renderTable(grouped, results.length, className, subjectName);
+        _renderTable(grouped, results.length, className, subjectName, selectedType, selectedSession, selectedTerm);
         toast.success(`Loaded ${grouped.size} student(s) with ${results.length} attempt(s).`);
       }
     } catch (err) {
