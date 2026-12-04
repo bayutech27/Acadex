@@ -21,7 +21,7 @@
 //   no changes are required in test.js or cbt.js. See inline comments.
 //
 // ============================================================================
-// SCORES / PAGINATION / TYPE FILTER UPDATE (this revision):
+// SCORES / PAGINATION / TYPE FILTER UPDATE:
 //   - Added a "Type" filter (Quiz / Test / Exam) to the CBT Scores form.
 //   - Scores table now shows a "#" row number column and a "Type" column.
 //   - Students are sorted alphabetically before render (case-insensitive).
@@ -29,6 +29,17 @@
 //     with a large "Load more" button revealing 5 more per click.
 //   - Scores table caps at 20 rows initially, with a large "Load more" button
 //     revealing 20 more per click. Both reset on each fresh fetch.
+//
+// ============================================================================
+// DATE FORMAT CRASH FIX (this revision):
+//   The previous `formatDateOnly()` only handled Date and string inputs.
+//   When a `test_results.completedAt` field arrived as a Firestore Timestamp,
+//   a plain {seconds, nanoseconds} object, or a numeric millisecond value,
+//   `d.getTime` was not a function and the whole scores render threw,
+//   aborting the fetch and showing "Error loading scores." The function
+//   has been rewritten to robustly normalize Date | string | number |
+//   Timestamp(.toDate) | Timestamp(.toMillis) | {seconds} | null → a Date
+//   (or '—' for unparseable values). No other behavior was changed.
 // ============================================================================
 
 import * as service from './service.js';
@@ -93,7 +104,7 @@ const csvStatusMsg     = document.getElementById('csvStatusMsg');
 const pendingQuestionsCount = document.getElementById('pendingQuestionsCount');
 
 // ==============================
-// NEW: DOM references for Scores Section (session/term/type selects)
+// DOM references for Scores Section (session/term/type selects)
 // ==============================
 const scoresClassSelect   = document.getElementById('scoresClassSelect');
 const scoresSubjectSelect = document.getElementById('scoresSubjectSelect');
@@ -104,17 +115,72 @@ const getScoresBtn        = document.getElementById('getScoresBtn');
 const scoresResultsContainer = document.getElementById('scoresResultsContainer');
 
 // ==============================
-// UTILITIES (unchanged)
+// UTILITIES
 // ==============================
 function escapeHtml(str) {
   if (!str) return '';
   return String(str).replace(/[&<>"']/g, m => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[m]));
 }
 
+// ============================================================
+// ROBUST DATE NORMALIZER
+// Accepts:
+//   - Date                    → itself
+//   - ISO / locale string     → new Date(string)
+//   - number (ms or seconds)  → new Date(...)
+//   - Firestore Timestamp     → .toDate() / .toMillis() / .seconds
+//   - plain {seconds} object  → seconds * 1000
+//   - anything else           → null
+// Returns a valid Date or null. Never throws.
+// ============================================================
+function normalizeDate(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'string' && !value.trim()) return null;
+
+  try {
+    // Native Date
+    if (value instanceof Date) {
+      return isNaN(value.getTime()) ? null : value;
+    }
+    // ISO / locale string
+    if (typeof value === 'string') {
+      const d = new Date(value);
+      return isNaN(d.getTime()) ? null : d;
+    }
+    // Numeric millis / seconds. Timestamps in ms are ~1e12+, so values
+    // below 1e12 are treated as seconds.
+    if (typeof value === 'number') {
+      if (!isFinite(value) || value === 0) return null;
+      const ms = value < 1e12 ? value * 1000 : value;
+      const d = new Date(ms);
+      return isNaN(d.getTime()) ? null : d;
+    }
+    // Firestore Timestamp (preferred path)
+    if (typeof value.toDate === 'function') {
+      const d = value.toDate();
+      return d instanceof Date && !isNaN(d.getTime()) ? d : null;
+    }
+    // Timestamp-like with toMillis
+    if (typeof value.toMillis === 'function') {
+      const ms = value.toMillis();
+      if (typeof ms !== 'number' || !isFinite(ms)) return null;
+      const d = new Date(ms);
+      return isNaN(d.getTime()) ? null : d;
+    }
+    // Plain object shaped like a Timestamp
+    if (typeof value.seconds === 'number') {
+      const d = new Date(value.seconds * 1000);
+      return isNaN(d.getTime()) ? null : d;
+    }
+  } catch (_) {
+    return null;
+  }
+  return null;
+}
+
 function formatDateOnly(isoOrDate) {
-  if (!isoOrDate) return '—';
-  const d = typeof isoOrDate === 'string' ? new Date(isoOrDate) : isoOrDate;
-  if (isNaN(d.getTime())) return '—';
+  const d = normalizeDate(isoOrDate);
+  if (!d) return '—';
   return d.toLocaleDateString('en-NG', { year:'numeric', month:'short', day:'numeric' });
 }
 
@@ -127,19 +193,12 @@ function getStatusBadge(status) {
   return map[status] || `<span class="status-badge">${escapeHtml(status)}</span>`;
 }
 
-// NEW: safely extract a millisecond timestamp from a CBT test's createdAt
-// (Firestore Timestamp, JS Date, ISO string, or missing → 0).
+// Safely extract a millisecond timestamp from a CBT test's createdAt
+// (Firestore Timestamp, JS Date, ISO string, numeric value, or missing).
 function getTestCreatedAtMs(t) {
   if (!t || !t.createdAt) return 0;
-  const c = t.createdAt;
-  if (typeof c.toDate === 'function') return c.toDate().getTime() || 0;
-  if (typeof c.seconds === 'number') return c.seconds * 1000;
-  if (c instanceof Date) return c.getTime() || 0;
-  if (typeof c === 'string') {
-    const parsed = new Date(c).getTime();
-    return isNaN(parsed) ? 0 : parsed;
-  }
-  return 0;
+  const d = normalizeDate(t.createdAt);
+  return d ? d.getTime() : 0;
 }
 
 // ==============================
@@ -231,7 +290,7 @@ async function loadSubjects() {
 }
 
 // ==============================
-// NEW: Check school subscription status and update UI
+// Check school subscription status and update UI
 // ==============================
 async function checkSubscriptionStatus() {
   if (!currentSchoolId) return;
@@ -284,7 +343,7 @@ function subscribeToTests() {
 
   unsubscribeTests = service.subscribeToTeacherCbt(currentTeacherId, currentSchoolId, (testsList) => {
     tests = testsList;
-    // NEW: rebuild the Session/Term filters now that the teacher's tests are loaded.
+    // Rebuild the Session/Term filters now that the teacher's tests are loaded.
     cbtScoresModule.refreshSessionTerm();
     checkAndExpireTests(tests);
     renderTestsTable(tests);
@@ -294,8 +353,7 @@ function subscribeToTests() {
 }
 
 // ==============================
-// RENDER TESTS TABLE
-// NEW: sort newest-first, cap at testsDisplayLimit, Load-more button.
+// RENDER TESTS TABLE — sort newest-first, cap at testsDisplayLimit, Load-more
 // ==============================
 function renderTestsTable(testList) {
   if (!testsTableWrapper) return;
@@ -424,18 +482,6 @@ async function endTest(testId) {
 // ============================================================
 // RESTART FIX — Start clears stale submission markers
 // ============================================================
-// Deletes every `cbt_submissions` record for the given test. Called only
-// from startTest(), because a "Start" action begins a NEW run of the test
-// and any markers from a previous run are stale.
-//
-// Design notes:
-//  - Non-throwing on purpose: callers decide how to handle failures.
-//  - Equality filters on cbtId + schoolId keep the query cheap and
-//    safely scoped; a composite index on (cbtId, schoolId) may be needed
-//    the first time this runs (Firestore will prompt).
-//  - Batches are chunked at 400 to remain safely under Firestore's
-//    500-operation-per-batch limit.
-//  - Returns the number of markers deleted (0 on error).
 async function clearSubmissionMarkers(testId) {
   if (!testId || !currentSchoolId) return 0;
   try {
@@ -1041,14 +1087,13 @@ const cbtScoresModule = (() => {
   let _distinctTerms = [];
   let _isFetching = false;
 
-  // FIX 2: 60-second in-memory reuse for test_results queries.
-  // Module variable only — never persisted to localStorage.
+  // 60-second in-memory reuse for test_results queries.
   const RESULTS_REUSE_MS = 60 * 1000;
   let _resultsCacheKey = null;
   let _resultsCacheTs = 0;
   let _resultsCacheData = null;
 
-  // NEW: scores table state (pagination + row construction)
+  // Scores table state (pagination + row construction)
   const SCORES_INITIAL_LIMIT = 20;
   const SCORES_LOAD_MORE_INCREMENT = 20;
   let _scoresDisplayLimit = SCORES_INITIAL_LIMIT;
@@ -1061,9 +1106,10 @@ const cbtScoresModule = (() => {
   let _scoresSessionLabel = '';
   let _scoresTermLabel = '';
 
+  // Delegate date formatting to the robust top-level normalizer.
+  // This is the single call-site that previously crashed the scores render
+  // when `completedAt` arrived in an unexpected shape.
   function _formatDate(val) {
-    if (!val) return '—';
-    if (typeof val.toDate === 'function') return formatDateOnly(val.toDate());
     return formatDateOnly(val);
   }
 
@@ -1103,13 +1149,11 @@ const cbtScoresModule = (() => {
     const sessionsSet = new Set();
     const termsSet = new Set();
 
-    // Current session from the academic calendar (may not be initialised yet).
     try {
       const currentSession = getCurrentSession();
       if (currentSession) sessionsSet.add(currentSession);
     } catch (_) { /* calendar not ready — skip */ }
 
-    // Sessions and terms seen in the teacher's own tests.
     if (Array.isArray(tests)) {
       for (const t of tests) {
         if (t && t.session) sessionsSet.add(t.session);
@@ -1117,14 +1161,11 @@ const cbtScoresModule = (() => {
       }
     }
 
-    // Fixed term labels used across the app (see academic-calendar.js),
-    // followed by any extra term strings found on the teacher's tests.
     const orderedTerms = ['First Term', 'Second Term', 'Third Term'];
     for (const t of termsSet) {
       if (!orderedTerms.includes(t)) orderedTerms.push(t);
     }
 
-    // Sessions newest first (e.g. "2025/2026" before "2024/2025").
     const sessions = Array.from(sessionsSet)
       .sort((a, b) => String(b).localeCompare(String(a)));
 
@@ -1132,8 +1173,6 @@ const cbtScoresModule = (() => {
   }
 
   // Rebuild only the Session and Term <select> options.
-  // Called from the subscribeToTests callback once `tests` has loaded.
-  // Makes ZERO Firestore reads.
   function refreshSessionTerm() {
     const sessionEl = sessionFilterEl();
     const termEl = termFilterEl();
@@ -1155,7 +1194,6 @@ const cbtScoresModule = (() => {
         ? _distinctTerms.map(t => `<option value="${escapeHtml(t)}">${escapeHtml(t)}</option>`).join('')
         : '<option value="" disabled>No terms found</option>');
 
-    // Keep the user's previous selection if it is still valid.
     if (prevSession && _distinctSessions.includes(prevSession)) sessionEl.value = prevSession;
     if (prevTerm && _distinctTerms.includes(prevTerm)) termEl.value = prevTerm;
   }
@@ -1177,7 +1215,6 @@ const cbtScoresModule = (() => {
       _fetchAssignedSubjects()
     ]);
 
-    // Sessions/terms now come from in-memory data only — no Firestore reads.
     const sessionTermData = _fetchDistinctSessionsAndTerms();
 
     _teacherClasses = classes;
@@ -1192,7 +1229,7 @@ const cbtScoresModule = (() => {
     // Type select is static — no dynamic population needed.
   }
 
-  // NEW: helper — case-insensitive match of a CBT's type against the selected type.
+  // Case-insensitive match of a CBT's type against the selected type.
   function _testMatchesType(t, selectedType) {
     if (!selectedType) return true;
     const want = String(selectedType).toLowerCase();
@@ -1200,10 +1237,10 @@ const cbtScoresModule = (() => {
     return have === want;
   }
 
-  // FIX 2: query test_results only for the teacher's own tests that match
-  // this class/subject/type/session/term. Uses `cbtId in [<=10]` chunks scoped
-  // by schoolId. 60-second in-memory reuse prevents repeat-click cost.
-  // NEW: results are tagged with the originating test's `type` so the table
+  // Query test_results only for the teacher's own tests that match
+  // this class/subject/type/session/term. Uses `cbtId in [<=10]` chunks
+  // scoped by schoolId. 60-second in-memory reuse prevents repeat-click cost.
+  // Results are tagged with the originating test's `type` so the table
   // can display a Type column without another lookup.
   async function _queryTestResults(classId, subjectId, selectedSession, selectedTerm, selectedType) {
     const selectedSubject = _teacherSubjects.find(s => s.id === subjectId);
@@ -1266,12 +1303,8 @@ const cbtScoresModule = (() => {
     return allResults;
   }
 
-  // FIX 3: classId parameter added. Uses cached service.getStudentsByClass
-  // (5-minute TTL, active students only) to build an id -> name map,
-  // replacing per-ID student reads. Inactive/graduated students are not
-  // in the active roster and correctly fall back to the stored
-  // userName/studentName on the result, then 'Unknown Student'.
-  // NEW: each attempt now also carries its CBT `type` for the new column.
+  // Group results by student (using cached class roster for names) and
+  // sort each student's attempts newest-first via the robust date normalizer.
   async function _groupByStudent(results, classId) {
     const map = new Map();
     for (const r of results) {
@@ -1311,22 +1344,22 @@ const cbtScoresModule = (() => {
       }
     }
 
-    // Ensure every entry has a display name and sort attempts newest-first.
+    // Ensure every entry has a display name and sort attempts newest-first
+    // using the robust date normalizer (never throws on unexpected shapes).
     for (const [, data] of map) {
       if (!data.studentName) data.studentName = 'Unknown Student';
       data.attempts.sort((a, b) => {
-        const da = a.completedAt?.toDate ? a.completedAt.toDate() : a.completedAt;
-        const db = b.completedAt?.toDate ? b.completedAt.toDate() : b.completedAt;
-        if (!da && !db) return 0;
-        if (!da) return 1;
-        if (!db) return -1;
-        return db - da;
+        const ta = normalizeDate(a.completedAt);
+        const tb = normalizeDate(b.completedAt);
+        const ma = ta ? ta.getTime() : 0;
+        const mb = tb ? tb.getTime() : 0;
+        return mb - ma;
       });
     }
     return map;
   }
 
-  // NEW: flattens grouped rows into a single array sorted alphabetically by
+  // Flattens grouped rows into a single array sorted alphabetically by
   // student name. Each attempt per student becomes its own row (numbered
   // sequentially). Pagination operates on this flat list.
   function _buildFlatRows(grouped) {
@@ -1356,7 +1389,8 @@ const cbtScoresModule = (() => {
 
   // Renders the currently visible window (0.._scoresDisplayLimit) of the
   // flat rows. Called from _renderTable (initial) and from the Load-more
-  // click (incremental).
+  // click (incremental). Date formatting goes through `_formatDate` which
+  // now safely handles every value shape.
   function _renderScoresResultView() {
     const el = resultsEl();
     if (!el) return;
@@ -1435,7 +1469,6 @@ const cbtScoresModule = (() => {
     const el = resultsEl();
     if (!el) return;
 
-    // Stash the state so the Load-more button can re-render without re-fetching.
     _scoresGrouped = grouped;
     _scoresTotalResults = totalResults;
     _scoresClassName = className;
@@ -1496,7 +1529,6 @@ const cbtScoresModule = (() => {
       if (results.length === 0) {
         _setResultsState('empty', `No ${selectedType} CBT scores found for ${className} · ${subjectName} during ${selectedSession} ${selectedTerm}.`);
       } else {
-        // FIX 3: classId passed so _groupByStudent uses the cached roster.
         const grouped = await _groupByStudent(results, classId);
         _renderTable(grouped, results.length, className, subjectName, selectedType, selectedSession, selectedTerm);
         toast.success(`Loaded ${grouped.size} student(s) with ${results.length} attempt(s).`);
@@ -1543,7 +1575,6 @@ async function initializeTeacherContext() {
       if (!currentSchoolId) throw new Error("School ID missing.");
       await initAcademicCalendar();
 
-      // NEW: Check subscription status before enabling CBT features.
       await checkSubscriptionStatus();
 
       let teacher = await service.getTeacherById(user.uid);
@@ -1561,7 +1592,6 @@ async function initializeTeacherContext() {
       subscribeToTests();
       await cbtScoresModule.init();
 
-      // Apply subscription UI once more after all dynamic elements are ready.
       applySubscriptionUI();
     } catch (err) {
       console.error("Initialization error:", err);
