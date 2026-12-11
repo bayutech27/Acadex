@@ -9,7 +9,11 @@
 //  • Existing report lookups now reliably use classId (5th arg) thanks to the
 //    service.js change.
 //
-// All existing UI and behaviour is otherwise unchanged.
+// BROADSHEET CALCULATION FIX (this update):
+//  • Each student's percentage is now computed against their own count of
+//    subjects actually offered (CA > 0 OR Exam > 0). Empty/zero subjects do not
+//    inflate the obtainable total. Term averages likewise ignore 0/0 rows.
+//  • All other behaviour, layout, ranking, and saving remain unchanged.
 
 import * as service from './service.js';
 import { getTeacherData } from './teacher-dashboard.js';
@@ -623,19 +627,34 @@ function sendToWhatsApp() {
   window.open(`https://wa.me/${digits}?text=${encodeURIComponent(message)}`, '_blank');
 }
 
-/* ---------------- Broadsheet (unchanged) ---------------- */
+/* ---------------- Broadsheet ---------------- */
 async function fetchClassScores(classId, term, session) {
   try { return await service.getScoresByClass(classId, currentSchoolId, term, session); }
   catch (err) { console.error('Class scores fetch error:', err); toast.error('Unable to load class scores. Please refresh the page.'); return []; }
 }
+
+/**
+ * Computes a student's average for a given term.
+ * Only subjects the student actually offers are counted. A subject is
+ * considered "offered" when CA > 0 OR Exam > 0 — 0/0 rows mean the
+ * student does not offer that subject and must not dilute the average.
+ */
 async function getStudentAverageForTerm(studentId, term, session) {
   const scores = await fetchScores(studentId, term, session);
   if (!scores.length) return null;
   let total = 0, count = 0;
-  for (const score of scores) { total += (score.ca || 0) + (score.exam || 0); count++; }
+  for (const score of scores) {
+    const ca   = Number(score.ca)   || 0;
+    const exam = Number(score.exam) || 0;
+    if (ca > 0 || exam > 0) {
+      total += ca + exam;
+      count++;
+    }
+  }
   if (count === 0) return null;
   return ((total / (count * 100)) * 100).toFixed(1);
 }
+
 async function generateBroadsheet() {
   if (!isSubscriptionActive) {
     const container = document.getElementById('broadsheetContainer');
@@ -682,17 +701,29 @@ async function generateBroadsheet() {
       const scores = scoresByStudent.get(student.id) || [];
       const scoreMap = new Map();
       scores.forEach(s => scoreMap.set(s.subjectId, { ca: s.ca, exam: s.exam, total: s.ca + s.exam }));
+
       let totalScore = 0;
+      let subjectsOffered = 0;                 // ← per-student offered subject count
       const subjectDetails = [];
+
       for (const subj of relevantSubjects) {
         const score = scoreMap.get(subj.id) || { ca: 0, exam: 0, total: 0 };
-        totalScore += score.total;
-        subjectDetails.push({ subjectName: subj.name, ca: score.ca, exam: score.exam, total: score.total });
+        const ca   = Number(score.ca)   || 0;
+        const exam = Number(score.exam) || 0;
+        // A subject counts as offered only when CA or Exam has a non-zero value.
+        if (ca > 0 || exam > 0) {
+          totalScore += ca + exam;
+          subjectsOffered++;
+        }
+        subjectDetails.push({ subjectName: subj.name, ca, exam, total: ca + exam });
       }
-      const totalObtainable = relevantSubjects.length * 100;
+
+      // Base obtainable on THIS student's own offered subjects, not the class-wide list.
+      const totalObtainable = subjectsOffered * 100;
       const average = totalObtainable ? (totalScore / totalObtainable) * 100 : 0;
-      const grade = calculateGrade(average);
-      const remark = getGradeRemark(grade);
+      const grade   = calculateGrade(average);
+      const remark  = getGradeRemark(grade);
+
       const t1 = term1Avg.get(student.id), t2 = term2Avg.get(student.id), t3 = term3Avg.get(student.id);
       const vals = [t1, t2, t3].filter(v => v !== null).map(Number);
       const combinedAvg = vals.length ? (vals.reduce((a, b) => a + b, 0) / vals.length).toFixed(1) : null;
