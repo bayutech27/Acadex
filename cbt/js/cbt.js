@@ -1,44 +1,17 @@
 // cbt/js/cbt.js - Acadex CBT Dashboard (Student)
-// Preserves all existing practice test functionality.
-// Adds real-time assigned tests table with status from Firestore.
-// In recent tests, shows actual subject name plus "(Assigned Test)" for CBT tests.
 //
-// NEW (per-student submission gate):
-//   • Listens to `cbt_submissions/{cbtId}_{studentId}` in real time.
-//   • Renders the "Take Test" button as "✅ Submitted" (disabled) once a
-//     submission marker exists — even while the test's global status is
-//     still 'started'.
-//   • startAssignedTest() runs THREE defence-in-depth guards so a student
-//     cannot retake a test they have already submitted.
+// NEW (per-student CBT access gate — admin controlled):
+//   • Reads `cbtAccess` from the student document (loaded in loadStudentProfile).
+//   • If `cbtAccess === false`, ALL assigned CBT is LOCKED:
+//       - A prominent banner is shown above the assigned tests table.
+//       - Every "Take Test" button is disabled and labelled "🔒 Locked".
+//       - startAssignedTest() also checks cbtAccess as a defence-in-depth guard.
+//   • Legacy students with NO `cbtAccess` field are treated as ALLOWED
+//     (backward-compatible).
+//   • Practice Tests (SmartBrain SSO) are NOT affected.
 //
-// NEW (recent tests — manual load):
-//   • Recent tests are NO LONGER loaded automatically on page load.
-//   • The student clicks "Check Your Recent Tests" (id: loadRecentTestsBtn)
-//     inside #recentTestsList, which calls setupRecentTests(). Once the
-//     container's innerHTML is replaced by the loaded tests, the button
-//     disappears naturally.
-//   • RECENT_TESTS_PAGE_SIZE = 4 → initial load shows 4 tests, and the
-//     "Load More" button loads 4 more per click.
-//
-// NEW (SmartBrain SSO — practice tests hand-off):
-//   • The "Practice Tests" tab no longer opens Acadex's in-app practice.
-//     Clicking it redirects the student to SmartBrain's SSO login page
-//     with their email, acadexUid, name, schoolId and a return URL (`r`).
-//   • SmartBrain's sso-login.html derives a password from the acadexUid
-//     and signs the student in (or creates the account on first visit).
-//   • "Assigned Tests" becomes the default tab (teacher-created tests
-//     still live and are taken inside Acadex).
-//   • Tabs are now bigger, bolder, more beautiful — Assigned first,
-//     Practice second — styled via JS-injected CSS (no CSS file changes).
-//
-// REMOVED (per cleanup request):
-//   • updateBasicStats() and its call site in initCBTDashboard() — the
-//     stats HTML no longer exists in cbt.html, so the underlying service
-//     call was throwing and triggering a toast on every page load.
-//   • The orphaned DOM refs (completedTests, averageScore, performanceMessage)
-//     that only that function used.
-//
-// All Firestore operations go through service.js where possible.
+// All other functionality (recent tests, submission gate, SmartBrain SSO,
+// tabs, quick/JAMB/WAEC launchers) is preserved unchanged.
 
 import { auth, db } from '../../js/firebase-config.js';
 import {
@@ -71,7 +44,6 @@ const WAEC_NECO_TIME = 40 * 60;
 const QUESTIONS_TO_FETCH = 20;
 const RECENT_TESTS_PAGE_SIZE = 4;
 
-// SmartBrain production URL — change here if the domain moves.
 const SMARTBRAIN_SSO_URL = 'https://smartbraincbt.vercel.app/dashboard/sso-login.html';
 
 const EXAM_TYPE_MAP = {
@@ -123,11 +95,23 @@ let unsubscribeRecentTests = null;
 let lastVisibleRecentDoc = null;
 let unsubscribeAssignedTests = null;
 
-// Per-student submission tracking + module-level listener snapshots
 let submittedCbtIds       = new Set();
 let unsubscribeSubmissions = null;
 let pendingAssignedTests   = [];
 let startedAssignedTests   = [];
+
+// ========== HELPER: CBT access check ==========
+// Returns true if the student is ALLOWED to take assigned CBT.
+// Legacy students without the field are treated as allowed.
+function hasCbtAccess() {
+    if (!currentStudentData) return true;      // profile not yet loaded → don't block UI prematurely
+    return currentStudentData.cbtAccess !== false;
+}
+
+function isCbtBlocked() {
+    if (!currentStudentData) return false;
+    return currentStudentData.cbtAccess === false;
+}
 
 // ========== HELPER FUNCTIONS ==========
 function convertTimestamp(value) {
@@ -224,7 +208,7 @@ function populateWaecNecoSubjects() {
     });
 }
 
-// ========== RECENT TESTS (kept for backward compat) ==========
+// ========== RECENT TESTS ==========
 async function setupRecentTests(userId) {
     if (unsubscribeRecentTests) unsubscribeRecentTests();
     const recentTestsList = document.getElementById('recentTestsList');
@@ -464,6 +448,7 @@ function subscribeToSubmissions() {
 function renderAssignedTestsTable() {
     if (!assignedTestsWrapper) return;
 
+    const cbtBlocked = isCbtBlocked();
     const tests = [...pendingAssignedTests, ...startedAssignedTests];
 
     if (!tests || tests.length === 0) {
@@ -481,8 +466,23 @@ function renderAssignedTestsTable() {
         else if (status === 'expired') statusBadge = '<span class="status-badge status-expired">Expired</span>';
         else statusBadge = `<span class="status-badge">${escapeHtml(status)}</span>`;
 
-        const isTakeEnabled = (status === 'started') && !hasSubmitted;
-        const buttonLabel = hasSubmitted ? '✅ Submitted' : 'Take Test';
+        // ── NEW: CBT access gating ──
+        let buttonLabel;
+        let isTakeEnabled = false;
+        if (hasSubmitted) {
+            buttonLabel = '✅ Submitted';
+            isTakeEnabled = false;
+        } else if (cbtBlocked) {
+            buttonLabel = '🔒 Locked';
+            isTakeEnabled = false;
+        } else if (status === 'started') {
+            buttonLabel = 'Take Test';
+            isTakeEnabled = true;
+        } else {
+            buttonLabel = 'Take Test';
+            isTakeEnabled = false;
+        }
+
         const takeButton = `<button class="take-test-btn" data-id="${test.id}" ${!isTakeEnabled ? 'disabled' : ''}>${buttonLabel}</button>`;
 
         return `
@@ -498,7 +498,26 @@ function renderAssignedTestsTable() {
         `;
     }).join('');
 
+    // Banner when CBT access is blocked
+    const blockBanner = cbtBlocked ? `
+        <div class="cbt-blocked-notice" style="
+            background: #fef2f2;
+            border: 1px solid #fecaca;
+            color: #991b1b;
+            padding: 14px 18px;
+            border-radius: 10px;
+            margin-bottom: 16px;
+            font-size: .92rem;
+            line-height: 1.5;
+        ">
+            <strong>⚠️ CBT Access Restricted:</strong>
+            Your access to assigned CBT tests has been restricted by your school administrator.
+            Please contact your school for assistance.
+        </div>
+    ` : '';
+
     assignedTestsWrapper.innerHTML = `
+        ${blockBanner}
         <div class="assigned-tests-table-wrapper">
             <table class="assigned-tests-table">
                 <thead>
@@ -521,6 +540,12 @@ function renderAssignedTestsTable() {
 
 async function startAssignedTest(cbtId) {
     try {
+        // ── Defence-in-depth #1: CBT access gate ──
+        if (isCbtBlocked()) {
+            toast.error('Your access to CBT has been restricted by your school administrator. Please contact them for assistance.');
+            return;
+        }
+
         if (submittedCbtIds.has(cbtId)) {
             toast.error('You have already submitted this test. It cannot be retaken.');
             return;
@@ -638,7 +663,7 @@ async function startAssignedTest(cbtId) {
     }
 }
 
-// ========== EXISTING TEST LAUNCHERS (dormant — practice HTML removed) ==========
+// ========== EXISTING TEST LAUNCHERS (dormant) ==========
 async function startQuickTest() {
     const selectedExam = classSelect.value;
     const selectedSubject = subjectSelect.value;
@@ -790,7 +815,7 @@ async function fetchQuestions(examType, subject) {
     }
 }
 
-// ========== JAMB DRILL UI (dormant — practice HTML removed) ==========
+// ========== JAMB DRILL UI (dormant) ==========
 function setupJambDrillSubjects() {
     if (!additionalSubjectsDiv) return;
     additionalSubjectsDiv.innerHTML = '';
@@ -821,8 +846,7 @@ function validateJambSubjectSelection() {
     }
 }
 
-// ========== TAB SYSTEM (iOS-style, Assigned first, Practice redirects) ==========
-
+// ========== TAB SYSTEM ==========
 function injectTabStyles() {
     if (document.getElementById('cbt-tab-modern-styles')) return;
     const style = document.createElement('style');
@@ -1022,10 +1046,6 @@ async function initCBTDashboard() {
             setupJambDrillSubjects();
 
             subscribeToSubmissions();
-
-            // NOTE: updateBasicStats() has been removed — the stats HTML
-            // no longer exists in cbt.html, so its service call was failing
-            // and triggering an unwanted toast on every page load.
 
             createTabs();
         } else {
