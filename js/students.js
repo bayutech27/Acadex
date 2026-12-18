@@ -1,56 +1,21 @@
 // students.js - Manage students with name parts, level filtering, dynamic class/subject loading
 // FULLY INTEGRATED with Central Academic Calendar (via admin.js exports)
 //
-// NEW: Status filter buttons for "Inactive" and "Graduated" students. Active students shown by default.
-// FIX: Direct Firestore query to fetch all students when status filter is selected, bypassing service caching.
-// FIX: Admission number generation uses direct Firestore (bypassing cache) to guarantee uniqueness.
-// FIX: ALL student list reads now bypass service cache so newly saved students appear immediately.
-// FIX: Missing `status` on legacy records defaults to 'active' so they still appear.
+// UPDATED: "All students" filter removed — students are now ONLY viewed class by class
+//          (or by Inactive/Graduated status) to minimize Firestore reads. The class filter
+//          now queries Firestore with `where('classId','==',...)` so only that class's
+//          documents are read. The status filters query with `where('status','==',...)`.
+//          The hidden "All" button is auto-hidden and the first class is auto-selected.
 //
-// NEW: Email is OPTIONAL for Nursery/Primary levels. When level is nursery or primary, the
-//      email input is ignored on save: no auth account is created, and the stored email
-//      field is set to an empty string. For Secondary, existing behavior is preserved
-//      (email required, auth account created, credentials displayed).
+// NEW: Per-student "CBT Access" toggle column. A clean switch toggles the Boolean
+//      `cbtAccess` field on the student document. ON = true, OFF = false.
+//      If `cbtAccess` does not exist on a legacy record it is treated as ON (allowed)
+//      and created as soon as the toggle is used. New students are created with
+//      `cbtAccess: false` so the admin must explicitly grant access.
 //
-// NEW: The `required` attribute on the email input is dynamically toggled by level:
-//        • Nursery / Primary → email input is NOT required.
-//        • Secondary         → email input IS required (original HTML behavior).
-//        • No level selected → original HTML `required` state is restored.
-//      This is done entirely from students.js — no HTML changes needed.
-//
-// NEW: Student save uses DIRECT Firestore setDoc (bypassing service.createStudent) for
-//      both Nursery/Primary AND Secondary flows, so no hidden subscription/cache/validation
-//      layer can silently break the write.
-//
-// NEW: Auto-recovery from auth/email-already-in-use. If a previous save created an auth
-//      account but failed to write the Firestore student document, the next save attempt
-//      signs in with the default password to recover the same uid and completes the
-//      Firestore write — healing the orphan auth account.
-//
-// NEW: Per-step diagnostic logs ([STUDENT-SAVE] ...) so the exact failing step is always
-//      visible in the browser console, per school.
-//
-// NEW: Cache invalidation after every successful student write so downstream pages
-//      (results.js, class.js, scores.js) always read fresh data.
-//
-// NEW: All newly-created students are ALWAYS locked (locked: true) on creation,
-//      irrespective of the school's subscription state. Only a super-admin can
-//      unlock a student later.
-//
-// NEW: Delete confirmation is now a styled in-page modal (not browser confirm()).
-//      The modal warns the user that all student data will be lost and cannot be
-//      recovered. Its Confirm button performs the actual deletion.
-//
-// UPDATED: Delete error handling is now accurate. The outcome is classified by
-//          whether the MAIN student document was deleted from Firestore:
-//            • Main student deleted → GREEN success toast. Cleanup of scores,
-//              reports and user record is best-effort; if any cleanup step fails,
-//              the toast is STILL green but the message notes that some related
-//              data may need manual cleanup (details logged to the console).
-//            • Main student NOT deleted → RED error toast. No misleading success.
-//          The toast color always matches whether the student is actually gone.
-//
-// All user-facing errors now show clear, friendly messages without technical jargon.
+// All other existing functionality (status filters, promote, bulk promote, delete,
+// subscription banner, credentials modal, email-required-for-secondary, recovery,
+// cache invalidation) is preserved unchanged.
 
 import { auth, firebaseConfig } from './firebase-config.js';
 import {
@@ -73,7 +38,7 @@ let currentSchoolId = null;
 let subjectsMap = new Map();
 let classesMap = new Map();
 let editingStudentId = null;
-let currentFilter = 'all'; // 'all', class name, 'inactive', 'graduated'
+let currentFilter = null; // class name, 'inactive', 'graduated' (no more 'all')
 let schoolName = '';
 let unsubscribeSub = null;
 
@@ -90,10 +55,6 @@ let nationalitySelect, stateSelect, religionSelect, parentPhoneInput;
 // ───────────────────────────────────────────────────────────────────────────────
 // DIAGNOSTIC + CACHE HELPERS
 // ───────────────────────────────────────────────────────────────────────────────
-
-/**
- * Diagnostic logger — makes it obvious WHERE a save fails, per school.
- */
 function logStep(step, data = {}) {
   console.log(`[STUDENT-SAVE] ${step}`, {
     schoolId: currentSchoolId,
@@ -101,24 +62,12 @@ function logStep(step, data = {}) {
   });
 }
 
-/**
- * Best-effort cache invalidation for student-related caches in service.js.
- * Safe no-op if the methods don't exist.
- */
 function invalidateStudentCaches() {
   try { service.invalidateStudents?.(); } catch (_) {}
   try { service.invalidateStudent?.();  } catch (_) {}
   try { service.invalidateScores?.();   } catch (_) {}
 }
 
-/**
- * Toggle the `required` attribute on the email input based on the selected level.
- *   • 'nursery' | 'primary'  → NOT required (email optional)
- *   • 'secondary'            → required (original HTML behavior)
- *   • '' (nothing selected)  → restore original HTML state
- *
- * Purely runtime — does not touch the HTML file.
- */
 function updateEmailRequiredForLevel(level) {
   if (!emailInput) return;
   const lvl = String(level || '').toLowerCase();
@@ -136,7 +85,65 @@ function updateEmailRequiredForLevel(level) {
 }
 
 // ───────────────────────────────────────────────────────────────────────────────
-// LISTS FOR DROPDOWNS (unchanged)
+// CBT ACCESS TOGGLE STYLES (injected once)
+// ───────────────────────────────────────────────────────────────────────────────
+function injectCbtToggleStyles() {
+  if (document.getElementById('cbt-toggle-styles')) return;
+  const style = document.createElement('style');
+  style.id = 'cbt-toggle-styles';
+  style.textContent = `
+    .cbt-access-toggle {
+      position: relative;
+      display: inline-block;
+      width: 48px;
+      height: 26px;
+      vertical-align: middle;
+    }
+    .cbt-access-toggle input {
+      opacity: 0;
+      width: 0;
+      height: 0;
+    }
+    .cbt-access-toggle .cbt-toggle-slider {
+      position: absolute;
+      cursor: pointer;
+      top: 0;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      background-color: #cbd5e1;
+      transition: background-color .3s ease;
+      border-radius: 26px;
+      box-shadow: inset 0 1px 3px rgba(0,0,0,0.1);
+    }
+    .cbt-access-toggle .cbt-toggle-slider:before {
+      position: absolute;
+      content: "";
+      height: 20px;
+      width: 20px;
+      left: 3px;
+      bottom: 3px;
+      background-color: #ffffff;
+      transition: transform .3s ease;
+      border-radius: 50%;
+      box-shadow: 0 1px 3px rgba(0,0,0,0.25);
+    }
+    .cbt-access-toggle input:checked + .cbt-toggle-slider {
+      background-color: #10b981;
+    }
+    .cbt-access-toggle input:checked + .cbt-toggle-slider:before {
+      transform: translateX(22px);
+    }
+    .cbt-access-toggle input:disabled + .cbt-toggle-slider {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+  `;
+  document.head.appendChild(style);
+}
+
+// ───────────────────────────────────────────────────────────────────────────────
+// LISTS FOR DROPDOWNS
 // ───────────────────────────────────────────────────────────────────────────────
 const NIGERIAN_STATES = [
   "Abia", "Adamawa", "Akwa Ibom", "Anambra", "Bauchi", "Bayelsa", "Benue", "Borno",
@@ -172,7 +179,7 @@ const COUNTRIES = [
 ];
 
 // ───────────────────────────────────────────────────────────────────────────────
-// SECONDARY FIREBASE APP (for student account creation – prevents admin logout)
+// SECONDARY FIREBASE APP
 // ───────────────────────────────────────────────────────────────────────────────
 let secondaryAuth = null;
 
@@ -185,7 +192,7 @@ function getSecondaryAuth() {
 }
 
 // ───────────────────────────────────────────────────────────────────────────────
-// HELPER: Raw subscription active check using service
+// HELPER: Raw subscription active check
 // ───────────────────────────────────────────────────────────────────────────────
 async function isRawSubscriptionActive(schoolId) {
   try {
@@ -200,7 +207,7 @@ async function isRawSubscriptionActive(schoolId) {
 }
 
 // ───────────────────────────────────────────────────────────────────────────────
-// Helper: Show credentials modal (unchanged)
+// Credentials modal
 // ───────────────────────────────────────────────────────────────────────────────
 function showCredentialsModal(fullName, email, tempPassword) {
   document.getElementById('credentialsModal')?.remove();
@@ -268,9 +275,7 @@ function showCredentialsModal(fullName, email, tempPassword) {
 }
 
 // ───────────────────────────────────────────────────────────────────────────────
-// Helper: Delete confirmation modal
-// Returns a Promise<boolean> — true if the user confirms deletion, false otherwise.
-// The Confirm button is the ONLY way the deletion proceeds.
+// Delete confirmation modal
 // ───────────────────────────────────────────────────────────────────────────────
 function showDeleteConfirmModal(studentName) {
   return new Promise((resolve) => {
@@ -359,11 +364,12 @@ export async function initStudentsPage() {
   religionSelect           = document.getElementById('studentReligion');
   parentPhoneInput         = document.getElementById('studentParentPhone');
 
-  // Capture the ORIGINAL `required` state from HTML so we can restore it
-  // whenever no level is selected. This is a one-time capture.
   if (emailInput) {
     originalEmailRequired = emailInput.required === true || emailInput.hasAttribute('required');
   }
+
+  // Inject CBT toggle styles once
+  injectCbtToggleStyles();
 
   // Populate dropdowns
   if (nationalitySelect) {
@@ -385,7 +391,6 @@ export async function initStudentsPage() {
     });
   }
 
-  // Populate level select with new order: Nursery, Primary, Secondary
   if (levelSelect) {
     levelSelect.innerHTML = `
       <option value="">-- Select Level --</option>
@@ -409,25 +414,21 @@ export async function initStudentsPage() {
 
   await generateClassFilterButtons();
 
-  // Set up bulk promote button event
   document.getElementById('bulkPromoteBtn')?.addEventListener('click', openBulkPromoteModal);
 
-  // Set up filter button delegation
   const filterContainer = document.getElementById('classFilterContainer');
   if (filterContainer) {
     filterContainer.addEventListener('click', (e) => {
       const btn = e.target.closest('.filter-btn');
       if (!btn) return;
 
-      // Remove active from all buttons
       filterContainer.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
       btn.classList.add('active');
 
-      // Determine filter type
       if (btn.dataset.status) {
         currentFilter = btn.dataset.status; // 'inactive' or 'graduated'
       } else {
-        currentFilter = btn.dataset.class || 'all';
+        currentFilter = btn.dataset.class || null;
       }
 
       toggleBulkPromoteButton();
@@ -435,7 +436,6 @@ export async function initStudentsPage() {
     });
   }
 
-  // Initialize bulk promote visibility
   toggleBulkPromoteButton();
 
   await loadAndDisplayStudents();
@@ -451,7 +451,6 @@ export async function initStudentsPage() {
   if (levelSelect) {
     levelSelect.addEventListener('change', async (e) => {
       const level = e.target.value;
-      // Toggle the email field's `required` state based on the selected level.
       updateEmailRequiredForLevel(level);
 
       if (level) {
@@ -477,13 +476,19 @@ export async function initStudentsPage() {
 }
 
 // ───────────────────────────────────────────────────────────────────────────────
-// DYNAMIC CLASS FILTER BUTTONS (using service.getClassesBySchool)
+// CLASS FILTER BUTTONS
+// - "All" button (data-class="all") is HIDDEN.
+// - First class is auto-selected so the page always shows a class-by-class view.
 // ───────────────────────────────────────────────────────────────────────────────
 async function generateClassFilterButtons() {
   const container = document.getElementById('classFilterContainer');
   if (!container) return;
 
-  // Remove existing dynamic class buttons (keep the static ones: All, Inactive, Graduated)
+  // Hide the "All" button (it still exists in HTML; we just remove it from view)
+  const allBtn = container.querySelector('.filter-btn[data-class="all"]');
+  if (allBtn) allBtn.style.display = 'none';
+
+  // Remove any previously-added dynamic class buttons
   const existingClassButtons = container.querySelectorAll('.filter-btn[data-class]:not([data-class="all"])');
   existingClassButtons.forEach(btn => btn.remove());
 
@@ -498,6 +503,18 @@ async function generateClassFilterButtons() {
       btn.textContent = cls.name;
       container.appendChild(btn);
     });
+
+    // Auto-select the first class (only if we currently have no valid filter)
+    if (classes.length === 0) {
+      currentFilter = null;
+    } else if (!currentFilter || currentFilter === 'all') {
+      const firstClassBtn = container.querySelector('.filter-btn[data-class]:not([data-class="all"])');
+      if (firstClassBtn) {
+        container.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
+        firstClassBtn.classList.add('active');
+        currentFilter = firstClassBtn.dataset.class;
+      }
+    }
   } catch (err) {
     console.error('Generate filter buttons error:', err);
     toast.error('Unable to load classes for filters. Please refresh.');
@@ -510,8 +527,7 @@ async function generateClassFilterButtons() {
 function toggleBulkPromoteButton() {
   const container = document.getElementById('bulkPromoteContainer');
   if (container) {
-    // Show only when a specific class is selected (not 'all', 'inactive', 'graduated')
-    const isClassFilter = currentFilter !== 'all' && currentFilter !== 'inactive' && currentFilter !== 'graduated';
+    const isClassFilter = currentFilter !== null && currentFilter !== 'inactive' && currentFilter !== 'graduated';
     container.style.display = isClassFilter ? 'block' : 'none';
   }
 }
@@ -538,7 +554,7 @@ function escapeHtml(str) {
 }
 
 // ───────────────────────────────────────────────────────────────────────────────
-// CLASS & SUBJECT LOADERS (using service)
+// CLASS & SUBJECT LOADERS
 // ───────────────────────────────────────────────────────────────────────────────
 async function loadAllClasses() {
   try {
@@ -628,7 +644,7 @@ async function loadSubjectsByLevel(level) {
 }
 
 // ───────────────────────────────────────────────────────────────────────────────
-// AGE HELPERS (unchanged)
+// AGE HELPERS
 // ───────────────────────────────────────────────────────────────────────────────
 function calculateAge(dobString) {
   if (!dobString) return null;
@@ -686,9 +702,6 @@ async function generateAdmissionNumber() {
   return `${schoolCode}/${currentYear}/${String(nextSeq).padStart(3, '0')}`;
 }
 
-/**
- * FIX: Direct Firestore read so the uniqueness check is never based on stale cache.
- */
 async function isAdmissionNumberUnique(admissionNo, excludeStudentId = null) {
   try {
     if (!admissionNo) return false;
@@ -711,7 +724,7 @@ async function isAdmissionNumberUnique(admissionNo, excludeStudentId = null) {
 }
 
 // ───────────────────────────────────────────────────────────────────────────────
-// IMAGE COMPRESSION (unchanged)
+// IMAGE COMPRESSION
 // ───────────────────────────────────────────────────────────────────────────────
 async function compressAndResizeImage(file, maxSizeKB = 750, targetWidth = 100, targetHeight = 100) {
   return new Promise((resolve, reject) => {
@@ -782,10 +795,7 @@ async function handlePassportUpload(e) {
 }
 
 // ───────────────────────────────────────────────────────────────────────────────
-// STUDENT LIST DISPLAY
-// FIX: ALWAYS reads fresh from Firestore (never trusts a cache) so newly saved
-//      students appear immediately, on every school.
-// FIX: Legacy records with missing `status` default to 'active' so they appear.
+// STUDENT LIST DISPLAY — CLASS-BY-CLASS (query-optimised)
 // ───────────────────────────────────────────────────────────────────────────────
 async function loadAndDisplayStudents() {
   const container = document.getElementById('studentsList');
@@ -797,22 +807,26 @@ async function loadAndDisplayStudents() {
     return;
   }
 
+  // No filter → prompt the user
+  if (!currentFilter) {
+    container.innerHTML = '<p>Please select a class to view students.</p>';
+    return;
+  }
+
   let students = [];
   try {
-    // ALWAYS fetch fresh from Firestore — never trust a cache for the student list.
-    const snapshot = await getDocs(
-      query(collection(db, 'students'), where('schoolId', '==', currentSchoolId))
-    );
-    const allStudents = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
-
-    if (currentFilter === 'all') {
-      students = allStudents.filter(s => (s.status || 'active') === 'active');
-    } else if (currentFilter === 'inactive') {
-      students = allStudents.filter(s => s.status === 'inactive');
-    } else if (currentFilter === 'graduated') {
-      students = allStudents.filter(s => s.status === 'graduated');
+    if (currentFilter === 'inactive' || currentFilter === 'graduated') {
+      // Query by status only → reads only matching docs
+      const snapshot = await getDocs(
+        query(
+          collection(db, 'students'),
+          where('schoolId', '==', currentSchoolId),
+          where('status', '==', currentFilter)
+        )
+      );
+      students = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
     } else {
-      // Specific class filter — find classId by name, then filter locally.
+      // Class filter — find classId by name then query that class only
       let classId = null;
       for (const [id, data] of classesMap.entries()) {
         if (data.name === currentFilter) { classId = id; break; }
@@ -821,9 +835,17 @@ async function loadAndDisplayStudents() {
         container.innerHTML = '<p>No students found for this class.</p>';
         return;
       }
-      students = allStudents.filter(
-        s => s.classId === classId && (s.status || 'active') === 'active'
+      const snapshot = await getDocs(
+        query(
+          collection(db, 'students'),
+          where('schoolId', '==', currentSchoolId),
+          where('classId', '==', classId)
+        )
       );
+      // Active-only (legacy records without `status` default to active)
+      students = snapshot.docs
+        .map(d => ({ id: d.id, ...d.data() }))
+        .filter(s => (s.status || 'active') === 'active');
     }
   } catch (err) {
     console.error('Load and display students error:', err);
@@ -836,15 +858,14 @@ async function loadAndDisplayStudents() {
 
   if (students.length === 0) {
     let message = 'No students found';
-    if (currentFilter === 'all') message = 'No active students found.';
-    else if (currentFilter === 'inactive') message = 'No inactive students found.';
+    if (currentFilter === 'inactive') message = 'No inactive students found.';
     else if (currentFilter === 'graduated') message = 'No graduated students found.';
     else message = `No active students found in ${currentFilter}.`;
     container.innerHTML = `<p>${message}</p>`;
     return;
   }
 
-  // Determine if we are in the First Term (only then show Promote button)
+  // Promote button shown only in First Term
   let isFirstTerm = false;
   try {
     const currentTerm = getCurrentTerm();
@@ -864,6 +885,7 @@ async function loadAndDisplayStudents() {
             <th>Email</th>
             <th>Class</th>
             <th>Status</th>
+            <th>CBT Access</th>
             <th>Locked</th>
             <th>Actions</th>
           </tr>
@@ -873,8 +895,9 @@ async function loadAndDisplayStudents() {
             const className   = classesMap.get(student.classId)?.name ?? 'Unknown';
             const passportSrc = student.passport || '';
             const currentStatus = student.status || 'active';
-            // Show promote button only for active students during first term
             const showPromote = isFirstTerm && currentStatus === 'active';
+            // cbtAccess: undefined → treated as ON (legacy compat); false → OFF; true → ON
+            const cbtOn = student.cbtAccess !== false;
             return `
               <tr>
                 <td>
@@ -894,19 +917,27 @@ async function loadAndDisplayStudents() {
                     <option value="graduated" ${currentStatus === 'graduated' ? 'selected' : ''}>Graduated</option>
                   </select>
                 </td>
+                  <td>
+                    <label class="cbt-access-toggle" title="${cbtOn ? 'Click to deny CBT access' : 'Click to grant CBT access'}">
+                      <input type="checkbox" class="cbt-access-checkbox" data-id="${student.id}" ${cbtOn ? 'checked' : ''}>
+                      <span class="cbt-toggle-slider"></span>
+                    </label>
+                  </td>
                   <td>${student.locked ? 'Yes' : 'No'}</td>
                   <td>
                   <button class="btn-secondary" onclick="window.editStudent('${student.id}')">Edit</button>
                   <button class="btn-danger"    onclick="window.deleteStudent('${student.id}')">Delete</button>
                   ${showPromote ? `<button class="btn-promote" onclick="window.promoteStudent('${student.id}')">Promote</button>` : ''}
                 </td>
-                `
-            }).join('')}
+              </tr>
+            `;
+          }).join('')}
         </tbody>
       </table>
     </div>
   `;
 
+  // ── Status select handlers ──
   document.querySelectorAll('.status-select').forEach(select => {
     select.addEventListener('change', async () => {
       const studentId = select.getAttribute('data-id');
@@ -937,19 +968,33 @@ async function loadAndDisplayStudents() {
     });
   });
 
+  // ── CBT Access toggle handlers ──
+  document.querySelectorAll('.cbt-access-checkbox').forEach(checkbox => {
+    checkbox.addEventListener('change', async (e) => {
+      const studentId = checkbox.getAttribute('data-id');
+      const newValue = checkbox.checked; // true = ON, false = OFF
+      checkbox.disabled = true;
+      try {
+        // updateDoc creates the `cbtAccess` field if it doesn't exist yet.
+        await updateDoc(doc(db, 'students', studentId), {
+          cbtAccess: newValue,
+          updatedAt: new Date()
+        });
+        invalidateStudentCaches();
+        toast.success(newValue ? 'CBT access granted.' : 'CBT access denied.');
+      } catch (err) {
+        console.error('Toggle CBT access error:', err);
+        checkbox.checked = !newValue; // revert UI
+        toast.error('Failed to update CBT access. Please try again.');
+      } finally {
+        checkbox.disabled = false;
+      }
+    });
+  });
+
   window.editStudent = (id) => openModal(id);
 
-  // ─────────────────────────────────────────────────────────────────────────
-  // DELETE STUDENT — accurate outcome reporting
-  //
-  // The outcome is classified by whether the MAIN student document is deleted
-  // from Firestore:
-  //   • Main student deleted   → GREEN success toast. Cleanup of scores,
-  //     reports and the user record is best-effort; failures there do NOT
-  //     turn the operation into a failure — they are logged for developers
-  //     and (if any occurred) mentioned briefly in the success message.
-  //   • Main student NOT deleted → RED error toast. No cleanup attempted.
-  // ─────────────────────────────────────────────────────────────────────────
+  // ── DELETE STUDENT ──
   window.deleteStudent = async (id) => {
     const studentForModal = students.find(s => s.id === id);
     const studentDisplayName = studentForModal?.name || 'this student';
@@ -960,7 +1005,6 @@ async function loadAndDisplayStudents() {
     showLoader();
 
     try {
-      // Fetch uid BEFORE deletion (best-effort — the student record may lack one).
       let studentUid = null;
       try {
         const studentData = await service.getStudentById(id);
@@ -969,7 +1013,6 @@ async function loadAndDisplayStudents() {
         console.warn('[Delete Student] Could not fetch student before deletion:', fetchErr);
       }
 
-      // ── STEP 1 (critical): delete the main student document ──
       let mainDeleteSucceeded = false;
       try {
         await service.deleteStudent(id);
@@ -979,20 +1022,14 @@ async function loadAndDisplayStudents() {
         toast.error('Failed to delete student. Please try again.');
       }
 
-      if (!mainDeleteSucceeded) {
-        return; // red error already shown — no cleanup, no misleading success
-      }
+      if (!mainDeleteSucceeded) return;
 
-      // ── STEP 2 (best-effort): clean up related data ──
-      // The student is already deleted at this point. Any failure below is
-      // logged for developers but does NOT change the success outcome.
       const cleanupIssues = [];
 
       try {
         const { collection, getDocs, query, where, deleteDoc } = await import('https://www.gstatic.com/firebasejs/12.11.0/firebase-firestore.js');
         const { db: localDb } = await import('./firebase-config.js');
 
-        // Scores
         try {
           const scoresSnap = await getDocs(query(collection(localDb, 'scores'), where('studentId', '==', id)));
           for (const d of scoresSnap.docs) await deleteDoc(d.ref);
@@ -1001,7 +1038,6 @@ async function loadAndDisplayStudents() {
           console.error('[Delete Student] Cleanup scores failed:', scoresErr);
         }
 
-        // Reports
         try {
           const reportsSnap = await getDocs(query(collection(localDb, 'reports'), where('studentId', '==', id)));
           for (const d of reportsSnap.docs) await deleteDoc(d.ref);
@@ -1014,7 +1050,6 @@ async function loadAndDisplayStudents() {
         console.error('[Delete Student] Could not load cleanup helpers:', importErr);
       }
 
-      // Disable the linked user account (if any)
       if (studentUid) {
         try {
           await updateDoc(doc(db, 'users', studentUid), { disabled: true, disabledAt: new Date() });
@@ -1027,12 +1062,9 @@ async function loadAndDisplayStudents() {
       invalidateStudentCaches();
       await loadAndDisplayStudents();
 
-      // ── STEP 3: report the outcome truthfully ──
       if (cleanupIssues.length === 0) {
         toast.success('Student and all associated data deleted successfully.');
       } else {
-        // Main delete succeeded → still GREEN success.
-        // The note is honest: some related data may need manual cleanup.
         toast.success('Student deleted successfully. (Some related data may need manual cleanup.)');
         console.warn('[Delete Student] Cleanup issues (main delete succeeded):', cleanupIssues);
       }
@@ -1041,12 +1073,11 @@ async function loadAndDisplayStudents() {
     }
   };
 
-  // Promote handler (individual)
   window.promoteStudent = (id) => openPromoteModal(id);
 }
 
 // ───────────────────────────────────────────────────────────────────────────────
-// PROMOTE STUDENT (move to another class) - Individual
+// PROMOTE — individual
 // ───────────────────────────────────────────────────────────────────────────────
 async function openPromoteModal(studentId) {
   const classes = Array.from(classesMap.entries()).map(([id, data]) => ({ id, ...data }));
@@ -1092,8 +1123,7 @@ async function promoteStudentToClass(studentId, newClassId) {
       toast.error('Selected class not found. Please refresh the page and try again.');
       return;
     }
-    // Use class level to update student's level
-    const newLevel = classInfo.level || 'primary'; // fallback to primary if missing
+    const newLevel = classInfo.level || 'primary';
     await updateDoc(doc(db, 'students', studentId), {
       classId: newClassId,
       level: newLevel,
@@ -1111,15 +1141,14 @@ async function promoteStudentToClass(studentId, newClassId) {
 }
 
 // ───────────────────────────────────────────────────────────────────────────────
-// BULK PROMOTE CLASS (move all students from current filtered class)
+// BULK PROMOTE
 // ───────────────────────────────────────────────────────────────────────────────
 async function openBulkPromoteModal() {
-  if (currentFilter === 'all' || currentFilter === 'inactive' || currentFilter === 'graduated') {
+  if (!currentFilter || currentFilter === 'inactive' || currentFilter === 'graduated') {
     toast.warning('Please select a specific class first.');
     return;
   }
 
-  // Find current class ID
   let currentClassId = null;
   for (const [id, data] of classesMap.entries()) {
     if (data.name === currentFilter) {
@@ -1132,7 +1161,6 @@ async function openBulkPromoteModal() {
     return;
   }
 
-  // Build list of target classes (exclude current one)
   const classes = Array.from(classesMap.entries())
     .map(([id, data]) => ({ id, ...data }))
     .filter(cls => cls.id !== currentClassId);
@@ -1186,7 +1214,6 @@ async function promoteClassToNewClass(currentClassId, newClassId) {
       return;
     }
 
-    // Fetch all students in the current class (active only)
     const students = await service.getStudentsByClass(currentSchoolId, currentClassId);
     const activeStudents = students.filter(s => (s.status || 'active') === 'active');
 
@@ -1218,7 +1245,6 @@ async function promoteClassToNewClass(currentClassId, newClassId) {
       toast.warning(`Promoted ${successCount} student(s), but ${failCount} failed. Please check and retry.`);
     }
 
-    // Refresh the student list (the old class will now be empty)
     await loadAndDisplayStudents();
   } catch (err) {
     console.error('Bulk promote class error:', err);
@@ -1260,7 +1286,6 @@ function openModal(studentId = null) {
     subjectsSelect.disabled = true;
   }
 
-  // Reset the email `required` state to the HTML default (no level selected yet).
   updateEmailRequiredForLevel('');
 
   if (studentId) {
@@ -1288,7 +1313,6 @@ async function loadStudentData(studentId) {
     const studentLevel = (student.level || 'secondary').toLowerCase();
     if (levelSelect) levelSelect.value = studentLevel;
 
-    // Ensure the email `required` state matches the student's actual level.
     updateEmailRequiredForLevel(studentLevel);
 
     if (studentLevel) {
@@ -1336,7 +1360,6 @@ function closeModal() {
   studentForm.reset();
   if (passportPreviewContainer) passportPreviewContainer.innerHTML = '';
   if (passportInput)            passportInput.dataset.base64 = '';
-  // Restore original email `required` state when modal closes.
   updateEmailRequiredForLevel('');
 }
 
@@ -1364,14 +1387,10 @@ async function handleStudentSubmit(e) {
   const religion = religionSelect?.value ?? '';
   const parentPhone = parentPhoneInput?.value.trim() ?? '';
 
-  // ─────────────────────────────────────────────────────────────────────────
-  // EMAIL HANDLING BY LEVEL
-  // ─────────────────────────────────────────────────────────────────────────
   const isLowerLevel   = (level === 'nursery' || level === 'primary');
   const emailFromInput = emailInput?.value.trim() ?? '';
   const email          = isLowerLevel ? '' : emailFromInput;
 
-  // Required fields validation: email is only required for Secondary.
   if (!surname || !firstName || !classId || !gender || !dob || !level) {
     toast.error('Please fill in all required fields (Surname, First Name, Level, Class, Gender, Date of Birth).');
     return;
@@ -1396,15 +1415,7 @@ async function handleStudentSubmit(e) {
     return;
   }
 
-  // ─────────────────────────────────────────────────────────────────────────
-  // LOCKED ON CREATION
-  // -------------------------------------------------------------------------
-  // Every newly created student is ALWAYS locked, regardless of whether the
-  // school's subscription is currently active. Only a super-admin can unlock
-  // a student later (enforced by Firestore rules).
-  // ─────────────────────────────────────────────────────────────────────────
   const lockedValue = true;
-
   const timestamp = new Date();
 
   const studentBaseData = {
@@ -1433,6 +1444,8 @@ async function handleStudentSubmit(e) {
   if (!editingStudentId) {
     studentBaseData.locked = lockedValue;
     studentBaseData.createdAt = timestamp;
+    // NEW: New students start with CBT access DENIED — admin must explicitly enable.
+    studentBaseData.cbtAccess = false;
   }
 
   if (!currentSchoolId) {
@@ -1442,9 +1455,9 @@ async function handleStudentSubmit(e) {
 
   showLoader();
   try {
-    // ======================= UPDATE =======================
     if (editingStudentId) {
-      delete studentBaseData.locked; // don't overwrite lock flag on edits
+      delete studentBaseData.locked;
+      delete studentBaseData.cbtAccess; // do not overwrite cbtAccess on edit
       logStep('update:start', { id: editingStudentId });
       await updateDoc(doc(db, 'students', editingStudentId), studentBaseData);
       logStep('update:success', { id: editingStudentId });
@@ -1456,16 +1469,13 @@ async function handleStudentSubmit(e) {
       return;
     }
 
-    // ======================= CREATE =======================
     const shouldCreateAuth = (level === 'secondary') && Boolean(emailFromInput);
 
     if (shouldCreateAuth) {
-      // ---------- Secondary flow ----------
       const secondaryAuthInstance = getSecondaryAuth();
       const defaultPassword = '$Acadex123';
       let uid = null;
 
-      // --- STEP 1: create (or recover) auth account ---
       try {
         logStep('step1:create-auth', { email: emailFromInput });
         const userCredential = await createUserWithEmailAndPassword(
@@ -1503,7 +1513,6 @@ async function handleStudentSubmit(e) {
         return;
       }
 
-      // --- STEP 2: write the student document to Firestore (DIRECT) ---
       const studentDocData = { ...studentBaseData, uid };
       try {
         logStep('step2:write-student', { uid, classId, schoolId: currentSchoolId, locked: true });
@@ -1519,7 +1528,6 @@ async function handleStudentSubmit(e) {
         return;
       }
 
-      // --- STEP 3: write the user document (DIRECT) ---
       const userDocData = {
         uid,
         email: emailFromInput,
@@ -1545,7 +1553,6 @@ async function handleStudentSubmit(e) {
       showCredentialsModal(fullName, emailFromInput, defaultPassword);
 
     } else {
-      // ---------- Nursery / Primary flow ----------
       try {
         const newStudentRef = doc(collection(db, 'students'));
         const studentDocData = { ...studentBaseData, uid: null, email: '' };
@@ -1581,7 +1588,7 @@ async function handleStudentSubmit(e) {
 }
 
 // ───────────────────────────────────────────────────────────────────────────────
-// SUBSCRIPTION PAYMENT BANNER (using service.subscribeToSubscription)
+// SUBSCRIPTION PAYMENT BANNER
 // ───────────────────────────────────────────────────────────────────────────────
 function injectSubscriptionUI() {
   if (!document.getElementById('paymentBannerContainer')) {
