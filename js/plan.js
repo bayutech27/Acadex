@@ -3,9 +3,14 @@
 // Per-school overrides live on the subscription doc: costNurseryPrimary, costSecondary.
 // Per-band access control: bandStatus.nurseryPrimary.active, bandStatus.secondary.active.
 // All counts are DERIVED from student.level queries — no stored counters.
-// handleNewStudentAddition is a NO-OP (subscriptionCovered:false on the student is the state).
-// PRESERVED: school-level lifecycle (status, locked, plan, term, session, endDate, auto-lock,
-//            renewal, plan/status sync, term/session checks).
+//
+// UPDATED: renewSubscriptionForCurrentTerm now marks ALL active students as
+//          subscriptionCovered:true before computing the term's covered counts.
+//          This means a school that just renewed has ZERO pending students —
+//          only students added AFTER renewal remain pending until approved.
+//
+// PRESERVED: school-level lifecycle (status, locked, plan, term, session, endDate,
+//            auto-lock, plan/status sync, term/session checks).
 
 import * as service from './service.js';
 import {
@@ -22,7 +27,6 @@ export const BAND_NURSERY_PRIMARY = 'nurseryPrimary';
 export const BAND_SECONDARY       = 'secondary';
 
 // ── Code-level default rates (naira per student per term) ──
-// Overridable per school via sub.costNurseryPrimary / sub.costSecondary.
 export const COST_NURSERY_PRIMARY = 700;
 export const COST_SECONDARY       = 1000;
 
@@ -39,14 +43,13 @@ function getPlanForStatus(status) {
 export function getBandFromLevel(level) {
   const lvl = String(level || '').toLowerCase();
   if (lvl === 'nursery' || lvl === 'primary') return BAND_NURSERY_PRIMARY;
-  return BAND_SECONDARY; // secondary or missing → secondary (matches students.js fallback)
+  return BAND_SECONDARY;
 }
 
 export function getBandLabel(band) {
   return band === BAND_NURSERY_PRIMARY ? 'Nursery/Primary' : 'Secondary';
 }
 
-/** Resolve the price for a band from a subscription data object (or code default). */
 function resolveBandPriceFromSub(sub, band) {
   if (sub) {
     if (band === BAND_NURSERY_PRIMARY &&
@@ -61,13 +64,11 @@ function resolveBandPriceFromSub(sub, band) {
   return band === BAND_NURSERY_PRIMARY ? COST_NURSERY_PRIMARY : COST_SECONDARY;
 }
 
-/** Resolve the price for a band at a school (reads the sub doc if not supplied). */
 export async function getBandPrice(schoolId, band, subData = null) {
   const sub = subData || await getSubscriptionStatus(schoolId);
   return resolveBandPriceFromSub(sub, band);
 }
 
-/** Resolve both prices at once — convenient for display. */
 export async function getBandPricing(schoolId, subData = null) {
   const sub = subData || await getSubscriptionStatus(schoolId);
   return {
@@ -117,7 +118,7 @@ export async function getBandSummary(schoolId, subData = null) {
 }
 
 // ───────────────────────────────────────────────────────────────────────────────
-// CORE SUBSCRIPTION STATUS (unchanged behaviour at school level)
+// CORE SUBSCRIPTION STATUS
 // ───────────────────────────────────────────────────────────────────────────────
 export async function getSubscriptionStatus(schoolId) {
   try {
@@ -165,7 +166,6 @@ export async function isSubscriptionActive(schoolId) {
   return true;
 }
 
-/** Effective per-band state = school active AND band flag on (legacy default: ON). */
 export async function getBandStatusFlags(schoolId, subData = null) {
   const sub = subData || await getSubscriptionStatus(schoolId);
   if (!sub) return { nurseryPrimary: false, secondary: false };
@@ -277,9 +277,6 @@ export async function checkSubscription(schoolId) {
   return await getSubscriptionStatus(schoolId);
 }
 
-/**
- * Recompute derived amounts from student queries; does NOT touch price override fields.
- */
 export async function updateSubscriptionAmount(schoolId) {
   try {
     const subRef = doc(db, 'schools', schoolId, 'subscription', SUBSCRIPTION_DOC_ID);
@@ -305,11 +302,6 @@ export async function updateSubscriptionAmount(schoolId) {
 // ───────────────────────────────────────────────────────────────────────────────
 // NEW STUDENT ADDITION — NO-OP
 // ───────────────────────────────────────────────────────────────────────────────
-/**
- * The student document itself carries `subscriptionCovered:false` (set on create).
- * All band counts are derived by querying students by `level`.
- * Kept for backward compatibility with existing callers — always resolves null.
- */
 export async function handleNewStudentAddition(schoolId, studentCount = 1, level = null) {
   return null;
 }
@@ -339,11 +331,6 @@ export async function approveExtraStudents(schoolId, band, approveCount) {
   }
 }
 
-/**
- * Mark `count` active uncovered students in `band` as subscriptionCovered:true.
- * Filters in memory to avoid composite index requirements.
- * Returns number of students actually updated.
- */
 async function markStudentsAsCovered(schoolId, band, count) {
   try {
     const q = query(
@@ -435,8 +422,15 @@ export async function autoLockExpiredSubscriptions() {
 }
 
 // ───────────────────────────────────────────────────────────────────────────────
-// RENEWAL (does NOT touch price override fields — super-admin owns those)
+// RENEWAL — marks all active students as covered
 // ───────────────────────────────────────────────────────────────────────────────
+/**
+ * Renews the subscription for the current term.
+ * IMPORTANT: marks every ACTIVE student as subscriptionCovered:true — the school
+ * is paying for the whole term, so there must be zero pending students immediately
+ * after renewal. Students added AFTER renewal start as subscriptionCovered:false
+ * (the legitimate "extra student" flow) and stay pending until super-admin approves.
+ */
 export async function renewSubscriptionForCurrentTerm(schoolId, coveredStudents = null, costPerStudent = null) {
   try {
     const { getCurrentTerm, getCurrentSession, initAcademicCalendar } = await import('./academic-calendar.js');
@@ -456,12 +450,37 @@ export async function renewSubscriptionForCurrentTerm(schoolId, coveredStudents 
     const termEnd = getTermEndDateFromSessionAndTerm(currentSession, currentTerm);
     if (!termEnd) throw new Error('Unable to determine term end date');
 
+    // ── STEP 1: Mark all ACTIVE students as covered for this term ──
+    // Chunked batches (500-write limit).
+    const studentsSnap = await getDocs(
+      query(
+        collection(db, 'students'),
+        where('schoolId', '==', schoolId),
+        where('status', '==', 'active')
+      )
+    );
+    const toMarkRefs = [];
+    studentsSnap.forEach(docSnap => {
+      if (docSnap.data().subscriptionCovered !== true) {
+        toMarkRefs.push(docSnap.ref);
+      }
+    });
+    const CHUNK_SIZE = 450;
+    for (let i = 0; i < toMarkRefs.length; i += CHUNK_SIZE) {
+      const batch = writeBatch(db);
+      toMarkRefs.slice(i, i + CHUNK_SIZE).forEach(ref =>
+        batch.update(ref, { subscriptionCovered: true }));
+      await batch.commit();
+    }
+
+    // ── STEP 2: Compute summary (all active students now covered) ──
     const subRef = doc(db, 'schools', schoolId, 'subscription', SUBSCRIPTION_DOC_ID);
     const subSnap = await getDoc(subRef);
-    const now = new Date();
+    const existingSub = subSnap.exists() ? subSnap.data() : null;
+    const existingBandStatus = existingSub?.bandStatus || null;
 
-    const summary = await getBandSummary(schoolId);
-    const existingBandStatus = subSnap.exists() ? subSnap.data().bandStatus : null;
+    const summary = await getBandSummary(schoolId, existingSub);
+    const now = new Date();
 
     const data = {
       status: 'active',
