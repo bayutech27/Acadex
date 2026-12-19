@@ -1,36 +1,30 @@
 // plan.js – Subscription management
 // Dual pricing: Nursery/Primary ₦700 default, Secondary ₦1000 default.
-// Per-school overrides live on the subscription doc: costNurseryPrimary, costSecondary.
+// Per-school overrides: costNurseryPrimary, costSecondary.
 // Per-band access control: bandStatus.nurseryPrimary.active, bandStatus.secondary.active.
-// All counts are DERIVED from student.level queries — no stored counters.
+// All counts DERIVED from student.level.
 //
-// UPDATED: renewSubscriptionForCurrentTerm now marks ALL active students as
-//          subscriptionCovered:true before computing the term's covered counts.
-//          This means a school that just renewed has ZERO pending students —
-//          only students added AFTER renewal remain pending until approved.
-//
-// PRESERVED: school-level lifecycle (status, locked, plan, term, session, endDate,
-//            auto-lock, plan/status sync, term/session checks).
+// FIX: markStudentsAsCovered and renewSubscriptionForCurrentTerm now fetch ALL students
+//      for the school and filter in memory, so LEGACY students with missing `status` /
+//      `subscriptionCovered` / `createdAt` fields are included (previously excluded by
+//      composite `where` filters, leaving them permanently pending).
 
 import * as service from './service.js';
 import {
   doc, updateDoc, setDoc, collection, query, where, getDocs,
-  writeBatch, orderBy, getDoc
+  writeBatch, getDoc
 } from 'https://www.gstatic.com/firebasejs/12.11.0/firebase-firestore.js';
 import { db } from './firebase-config.js';
 import { toast } from './error-handler.js';
 
 const SUBSCRIPTION_DOC_ID = 'current';
 
-// ── Band identifiers ──
 export const BAND_NURSERY_PRIMARY = 'nurseryPrimary';
 export const BAND_SECONDARY       = 'secondary';
 
-// ── Code-level default rates (naira per student per term) ──
 export const COST_NURSERY_PRIMARY = 700;
 export const COST_SECONDARY       = 1000;
 
-// ── Plan ↔ status mapping ──
 const PLAN_FOR_ACTIVE  = 'premium';
 const PLAN_FOR_EXPIRED = 'freemium';
 function getPlanForStatus(status) {
@@ -78,7 +72,7 @@ export async function getBandPricing(schoolId, subData = null) {
 }
 
 // ───────────────────────────────────────────────────────────────────────────────
-// BAND SUMMARY (derived — one student query, bucketed in memory)
+// BAND SUMMARY
 // ───────────────────────────────────────────────────────────────────────────────
 export async function getBandSummary(schoolId, subData = null) {
   const sub = subData || await getSubscriptionStatus(schoolId);
@@ -118,7 +112,7 @@ export async function getBandSummary(schoolId, subData = null) {
 }
 
 // ───────────────────────────────────────────────────────────────────────────────
-// CORE SUBSCRIPTION STATUS
+// SUBSCRIPTION STATUS
 // ───────────────────────────────────────────────────────────────────────────────
 export async function getSubscriptionStatus(schoolId) {
   try {
@@ -217,7 +211,7 @@ export async function syncPlanWithStatus(schoolId) {
 }
 
 // ───────────────────────────────────────────────────────────────────────────────
-// LOCK / UNLOCK SCHOOL
+// LOCK / UNLOCK
 // ───────────────────────────────────────────────────────────────────────────────
 export async function lockSchool(schoolId) {
   try {
@@ -331,26 +325,42 @@ export async function approveExtraStudents(schoolId, band, approveCount) {
   }
 }
 
+// FIX: fetch ALL school students, filter in memory. Handles legacy students missing
+//      `status` / `subscriptionCovered` / `createdAt` fields — the previous composite
+//      `where` query silently excluded them.
 async function markStudentsAsCovered(schoolId, band, count) {
   try {
-    const q = query(
-      collection(db, 'students'),
-      where('schoolId', '==', schoolId),
-      where('status', '==', 'active'),
-      where('subscriptionCovered', '==', false),
-      orderBy('createdAt', 'asc')
+    const snap = await getDocs(
+      query(collection(db, 'students'), where('schoolId', '==', schoolId))
     );
-    const snap = await getDocs(q);
+
+    // Collect eligible: active + uncovered + matching band
+    const eligible = [];
+    snap.forEach(docSnap => {
+      const data = docSnap.data();
+      const isActive    = (data.status || 'active') === 'active';
+      const isUncovered = data.subscriptionCovered !== true;
+      if (!isActive || !isUncovered) return;
+      if (getBandFromLevel(data.level) !== band) return;
+      eligible.push({ ref: docSnap.ref, data });
+    });
+
+    // Sort oldest-first (fallback: 0 for missing createdAt)
+    eligible.sort((a, b) => {
+      const aVal = a.data.createdAt;
+      const bVal = b.data.createdAt;
+      const aTime = aVal?.toDate ? aVal.toDate().getTime() : (aVal ? new Date(aVal).getTime() : 0);
+      const bTime = bVal?.toDate ? bVal.toDate().getTime() : (bVal ? new Date(bVal).getTime() : 0);
+      return aTime - bTime;
+    });
+
+    const toUpdate = eligible.slice(0, count);
+    if (toUpdate.length === 0) return 0;
+
     const batch = writeBatch(db);
-    let updated = 0;
-    for (const docSnap of snap.docs) {
-      if (updated >= count) break;
-      if (getBandFromLevel(docSnap.data().level) !== band) continue;
-      batch.update(docSnap.ref, { subscriptionCovered: true });
-      updated++;
-    }
-    if (updated > 0) await batch.commit();
-    return updated;
+    toUpdate.forEach(item => batch.update(item.ref, { subscriptionCovered: true }));
+    await batch.commit();
+    return toUpdate.length;
   } catch (err) {
     console.error('Mark students as covered error:', err);
     toast.warning('Unable to mark students as covered. Please contact support.');
@@ -359,7 +369,7 @@ async function markStudentsAsCovered(schoolId, band, count) {
 }
 
 // ───────────────────────────────────────────────────────────────────────────────
-// AUTO-LOCK EXPIRED SUBSCRIPTIONS (school-level, unchanged)
+// AUTO-LOCK EXPIRED SUBSCRIPTIONS
 // ───────────────────────────────────────────────────────────────────────────────
 export async function autoLockExpiredSubscriptions() {
   const now = new Date();
@@ -423,14 +433,9 @@ export async function autoLockExpiredSubscriptions() {
 
 // ───────────────────────────────────────────────────────────────────────────────
 // RENEWAL — marks all active students as covered
+// FIX: fetches ALL school students, filters in memory — includes legacy students
+//      missing `status` field (previously excluded, leaving them permanently pending).
 // ───────────────────────────────────────────────────────────────────────────────
-/**
- * Renews the subscription for the current term.
- * IMPORTANT: marks every ACTIVE student as subscriptionCovered:true — the school
- * is paying for the whole term, so there must be zero pending students immediately
- * after renewal. Students added AFTER renewal start as subscriptionCovered:false
- * (the legitimate "extra student" flow) and stay pending until super-admin approves.
- */
 export async function renewSubscriptionForCurrentTerm(schoolId, coveredStudents = null, costPerStudent = null) {
   try {
     const { getCurrentTerm, getCurrentSession, initAcademicCalendar } = await import('./academic-calendar.js');
@@ -450,18 +455,17 @@ export async function renewSubscriptionForCurrentTerm(schoolId, coveredStudents 
     const termEnd = getTermEndDateFromSessionAndTerm(currentSession, currentTerm);
     if (!termEnd) throw new Error('Unable to determine term end date');
 
-    // ── STEP 1: Mark all ACTIVE students as covered for this term ──
-    // Chunked batches (500-write limit).
+    // ── STEP 1: Mark all ACTIVE students as covered ──
+    // FIX: fetch all school students, filter in memory so legacy students
+    //      (missing `status` field → treated as active) are included.
     const studentsSnap = await getDocs(
-      query(
-        collection(db, 'students'),
-        where('schoolId', '==', schoolId),
-        where('status', '==', 'active')
-      )
+      query(collection(db, 'students'), where('schoolId', '==', schoolId))
     );
     const toMarkRefs = [];
     studentsSnap.forEach(docSnap => {
-      if (docSnap.data().subscriptionCovered !== true) {
+      const data = docSnap.data();
+      const isActive = (data.status || 'active') === 'active';
+      if (isActive && data.subscriptionCovered !== true) {
         toMarkRefs.push(docSnap.ref);
       }
     });
@@ -530,7 +534,7 @@ function getTermEndDateFromSessionAndTerm(session, term) {
 }
 
 // ───────────────────────────────────────────────────────────────────────────────
-// RAW / LISTENER HELPERS (unchanged)
+// RAW / LISTENER HELPERS
 // ───────────────────────────────────────────────────────────────────────────────
 export async function getRawSubscription(schoolId) {
   try {
