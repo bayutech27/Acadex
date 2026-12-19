@@ -1,6 +1,8 @@
 // admin.js - Admin dashboard with subscription UI (Paystack + WhatsApp)
 // FULLY INTEGRATED with Central Academic Calendar Engine
 // ADDED: offline caching, retry logic, fallback for school info, centralised admin page boot.
+// DUAL PRICING: per-band fee + pending display (Nursery/Primary ₦700, Secondary ₦1000 default,
+//               overridable per school via subscription doc). Counts derived from student.level.
 
 import { auth, db } from './firebase-config.js';
 import {
@@ -17,6 +19,10 @@ import {
   handleNewStudentAddition,
   getSubscriptionStatus,
   getSubscriptionDisplayStatus,
+  getBandSummary,
+  getBandStatusFlags,
+  BAND_NURSERY_PRIMARY,
+  BAND_SECONDARY,
 } from './plan.js';
 import { showNotification, handleError, showLoader, hideLoader, toast } from './error-handler.js';
 import { showPageLoader, hidePageLoader } from './loading.js';
@@ -35,7 +41,6 @@ import {
 } from './academic-calendar.js';
 import { syncAcademicCalendar, startPeriodicSync } from './calendar-sync.js';
 
-// NEW: security imports
 import { enforcePasswordChange } from './security.js';
 
 // ───────────────────────────────────────────────────────────────────────────────
@@ -85,11 +90,10 @@ export async function getCurrentSchoolId() {
   return currentUserData?.schoolId ?? null;
 }
 
-// Calendar sync periodic timer handle
 let calendarStopPeriodicSync = null;
 
 // ───────────────────────────────────────────────────────────────────────────────
-// ADMIN PAGE PROTECTION
+// ADMIN PAGE PROTECTION (unchanged)
 // ───────────────────────────────────────────────────────────────────────────────
 export async function protectAdminPage() {
   await waitForAuth();
@@ -141,15 +145,12 @@ export async function protectAdminPage() {
     showSubscriptionExpiredBanner();
   }
 
-  // ======= NEW: enforce password change =======
   try {
     await enforcePasswordChange(window.location.href);
   } catch (e) {
-    // If enforcePasswordChange throws (redirect), we exit
     return null;
   }
 
-  // ======= NEW: disabled account check =======
   if (currentUserData.disabled) {
     toast.error('Your account has been disabled. Contact the school.');
     await logoutUser();
@@ -161,14 +162,13 @@ export async function protectAdminPage() {
   initSubscriptionUI(schoolId);
   setupLogout();
 
-  // ========== Load school info with retry and caching ==========
   await loadSchoolInfoWithRetry();
 
   return { user: currentUser, userData: currentUserData };
 }
 
 // ───────────────────────────────────────────────────────────────────────────────
-// LOGOUT
+// LOGOUT (unchanged)
 // ───────────────────────────────────────────────────────────────────────────────
 let logoutHandlersAttached = false;
 
@@ -211,7 +211,7 @@ export function setupLogout() {
 }
 
 // ───────────────────────────────────────────────────────────────────────────────
-// SUBSCRIPTION BANNERS
+// SUBSCRIPTION BANNERS (unchanged)
 // ───────────────────────────────────────────────────────────────────────────────
 function showSubscriptionExpiredBanner() {
   const existingBanner = document.getElementById('subscriptionExpiredBanner');
@@ -257,12 +257,11 @@ function showPaymentBanner() {
   `;
   container.appendChild(banner);
 
-  // ======= NEW: payment reference logging =======
   document.getElementById('paystackPaymentBtn')?.addEventListener('click', async () => {
     const ref = 'PAY-' + Date.now() + '-' + Math.random().toString(36).substr(2, 5);
     await setDoc(doc(db, 'paymentReferences', ref), {
       schoolId: currentUserData.schoolId,
-      amount: 0, // update with actual amount when available
+      amount: 0,
       reason: 'renewal',
       createdAt: new Date(),
       status: 'pending',
@@ -325,22 +324,47 @@ export function setupSidebar() {
   });
 }
 
+// ───────────────────────────────────────────────────────────────────────────────
+// UPDATE BADGE — per-band
+// ───────────────────────────────────────────────────────────────────────────────
 async function updateSubscriptionBadge(schoolId) {
   try {
-    const displayStatus = await getSubscriptionDisplayStatus(schoolId);
     const badge = document.getElementById('subscriptionBadge');
-    if (badge) {
-      if (displayStatus === 'active') {
-        badge.innerText = '✅ Active';
-        badge.style.color = '#10b981';
-        badge.classList.add('active');
-        badge.classList.remove('expired');
-      } else {
-        badge.innerText = '⚠️ Expired';
-        badge.style.color = '#ef4444';
-        badge.classList.add('expired');
-        badge.classList.remove('active');
-      }
+    if (!badge) return;
+
+    const sub = await getSubscriptionStatus(schoolId);
+    if (!sub || sub.status !== 'active' || sub.locked === true) {
+      badge.innerText = '⚠️ Expired';
+      badge.style.color = '#ef4444';
+      badge.classList.add('expired');
+      badge.classList.remove('active');
+      return;
+    }
+
+    const flags = await getBandStatusFlags(schoolId, sub);
+    const npOn  = flags.nurseryPrimary;
+    const secOn = flags.secondary;
+
+    if (npOn && secOn) {
+      badge.innerText = '✅ Active';
+      badge.style.color = '#10b981';
+      badge.classList.add('active');
+      badge.classList.remove('expired');
+    } else if (npOn && !secOn) {
+      badge.innerText = '⚠️ N/P only';
+      badge.style.color = '#f59e0b';
+      badge.classList.add('expired');
+      badge.classList.remove('active');
+    } else if (!npOn && secOn) {
+      badge.innerText = '⚠️ Sec only';
+      badge.style.color = '#f59e0b';
+      badge.classList.add('expired');
+      badge.classList.remove('active');
+    } else {
+      badge.innerText = '⚠️ No Access';
+      badge.style.color = '#ef4444';
+      badge.classList.add('expired');
+      badge.classList.remove('active');
     }
   } catch (err) {
     console.error('Badge update error:', err);
@@ -388,8 +412,11 @@ export function initSubscriptionUI(schoolId) {
     const sub = snap.data();
 
     await alignSubscriptionEndDate(schoolId, sub);
-    await updateFeeDisplay(schoolId, sub);
-    await updatePendingExtraDisplay(schoolId, sub);
+
+    // Compute band summary once and share with both display functions.
+    const summary = await getBandSummary(schoolId, sub);
+    await updateFeeDisplay(schoolId, sub, summary);
+    await updatePendingExtraDisplay(schoolId, sub, summary);
 
     const isActive = sub.status === 'active' && sub.locked === false;
     if (isActive) {
@@ -406,74 +433,97 @@ export function initSubscriptionUI(schoolId) {
   });
 }
 
-async function updateFeeDisplay(schoolId, sub) {
+// ───────────────────────────────────────────────────────────────────────────────
+// FEE DISPLAY — per-band
+// ───────────────────────────────────────────────────────────────────────────────
+async function updateFeeDisplay(schoolId, sub, summary = null) {
   const feeContainer = document.getElementById('subscriptionFeeContainer');
   if (!feeContainer) return;
+  if (!summary) summary = await getBandSummary(schoolId, sub);
 
-  const isActive      = sub.status === 'active' && sub.locked === false;
-  const plan          = sub.plan || 'Basic';
-  const costPerStudent = sub.costPerStudent || 1000;
+  const isActive = sub.status === 'active' && sub.locked === false;
+  const flags    = await getBandStatusFlags(schoolId, sub);
+
+  const npPrice  = summary.nurseryPrimary.costPerStudent;
+  const secPrice = summary.secondary.costPerStudent;
 
   if (!isActive) {
-    let totalActiveStudents = 0;
-    try {
-      const snap = await getDocs(
-        query(collection(db, 'students'), where('schoolId', '==', schoolId), where('status', '==', 'active'))
-      );
-      totalActiveStudents = snap.size;
-    } catch (err) {
-      console.error('Student count error:', err);
-      toast.warning('Unable to calculate student count. Please refresh the page.');
-    }
-    const totalFee = totalActiveStudents * costPerStudent;
+    // School expired → count active students (would-be-billed if renewed)
+    const npCount  = summary.nurseryPrimary.active;
+    const secCount = summary.secondary.active;
+    const npFee    = npCount * npPrice;
+    const secFee   = secCount * secPrice;
+    const totalFee = npFee + secFee;
     feeContainer.innerHTML = `
       <div style="background:#fef3c7;border-left:4px solid #f59e0b;padding:12px 16px;border-radius:8px;margin:16px 0;">
-        <strong>💰 Subscription Fee Due</strong><br>
-        Active students: ${totalActiveStudents} × ₦${costPerStudent} = <strong>₦${totalFee.toLocaleString()}</strong><br>
+        <strong>💰 Subscription Fee Due</strong>
+        <div style="margin-top:8px;">
+          <div>Nursery/Primary: ${npCount} × ₦${npPrice.toLocaleString()} = <strong>₦${npFee.toLocaleString()}</strong></div>
+          <div>Secondary: ${secCount} × ₦${secPrice.toLocaleString()} = <strong>₦${secFee.toLocaleString()}</strong></div>
+        </div>
+        <div style="margin-top:8px;font-weight:600;">Total: ₦${totalFee.toLocaleString()}</div>
         <small>Your subscription has expired. Please renew to unlock all features.</small>
       </div>`;
   } else {
+    // School active → count covered students (billed)
+    const npCount  = summary.nurseryPrimary.covered;
+    const secCount = summary.secondary.covered;
+    const npFee    = npCount * npPrice;
+    const secFee   = secCount * secPrice;
+    const totalFee = npFee + secFee;
+
+    let extraNote = '';
+    if (!flags.nurseryPrimary || !flags.secondary) {
+      const offBands = [];
+      if (!flags.nurseryPrimary) offBands.push('Nursery/Primary');
+      if (!flags.secondary)      offBands.push('Secondary');
+      extraNote = `<div style="margin-top:8px;color:#92400e;font-size:.88rem;">⚠️ ${offBands.join(', ')} access is currently suspended by the super-admin.</div>`;
+    }
+
     feeContainer.innerHTML = `
       <div style="background:#dcfce7;border-left:4px solid #10b981;padding:12px 16px;border-radius:8px;margin:16px 0;">
         <strong>✅ Subscription active</strong>
+        <div style="margin-top:8px;">
+          <div>Nursery/Primary: ${npCount} covered × ₦${npPrice.toLocaleString()} = <strong>₦${npFee.toLocaleString()}</strong></div>
+          <div>Secondary: ${secCount} covered × ₦${secPrice.toLocaleString()} = <strong>₦${secFee.toLocaleString()}</strong></div>
+        </div>
+        <div style="margin-top:8px;font-weight:600;">Total: ₦${totalFee.toLocaleString()}</div>
+        ${extraNote}
       </div>`;
   }
 }
 
-async function updatePendingExtraDisplay(schoolId, sub = null) {
+// ───────────────────────────────────────────────────────────────────────────────
+// PENDING EXTRA DISPLAY — per-band
+// ───────────────────────────────────────────────────────────────────────────────
+async function updatePendingExtraDisplay(schoolId, sub = null, summary = null) {
   const pendingContainer = document.getElementById('pendingExtraContainer');
   if (!pendingContainer) return;
+  if (!summary) summary = await getBandSummary(schoolId, sub);
 
-  let lockedCount = 0;
-  try {
-    const lockedSnap = await getDocs(
-      query(collection(db, 'students'), where('schoolId', '==', schoolId), where('locked', '==', true))
-    );
-    lockedCount = lockedSnap.size;
-  } catch (err) {
-    console.error('Locked students count error:', err);
-    toast.warning('Unable to load pending students list.');
+  const npPending  = summary.nurseryPrimary.pending;
+  const secPending = summary.secondary.pending;
+
+  if (npPending === 0 && secPending === 0) {
+    pendingContainer.innerHTML = '';
+    return;
   }
 
-  if (lockedCount === 0) { pendingContainer.innerHTML = ''; return; }
+  const npPrice  = summary.nurseryPrimary.costPerStudent;
+  const secPrice = summary.secondary.costPerStudent;
+  const npFee    = npPending * npPrice;
+  const secFee   = secPending * secPrice;
+  const totalExtraFee = npFee + secFee;
 
-  let costPerStudent = sub?.costPerStudent ?? 1000;
-  if (!sub) {
-    try {
-      const subSnap = await getDoc(doc(db, 'schools', schoolId, 'subscription', 'current'));
-      if (subSnap.exists()) costPerStudent = subSnap.data().costPerStudent || 1000;
-    } catch (err) {
-      console.error('Cost fetch error:', err);
-    }
-  }
-
-  const totalExtraFee = lockedCount * costPerStudent;
   pendingContainer.innerHTML = `
     <div style="background:#e0f2fe;border-left:4px solid #0284c7;border-radius:12px;padding:16px 20px;margin:16px 0;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:16px;">
       <div>
-        <strong style="font-size:1rem;">⏳ Pending Extra Students</strong><br>
-        ${lockedCount} student(s) awaiting approval.<br>
-        <strong>Payment required:</strong> ${lockedCount} × ₦${costPerStudent} = <strong>₦${totalExtraFee.toLocaleString()}</strong>
+        <strong style="font-size:1rem;">⏳ Pending Extra Students</strong>
+        <div style="margin-top:8px;">
+          ${npPending > 0 ? `<div>Nursery/Primary: ${npPending} × ₦${npPrice.toLocaleString()} = <strong>₦${npFee.toLocaleString()}</strong></div>` : ''}
+          ${secPending > 0 ? `<div>Secondary: ${secPending} × ₦${secPrice.toLocaleString()} = <strong>₦${secFee.toLocaleString()}</strong></div>` : ''}
+        </div>
+        <div style="margin-top:8px;"><strong>Payment required:</strong> ₦${totalExtraFee.toLocaleString()}</div>
       </div>
       <div style="display:flex;gap:12px;flex-wrap:wrap;">
         <button id="payNowPendingBtn" class="paystack-btn" style="background:#00b3f0;">💳 Pay Now</button>
@@ -496,7 +546,7 @@ async function updatePendingExtraDisplay(schoolId, sub = null) {
 }
 
 // ───────────────────────────────────────────────────────────────────────────────
-// ACADEMIC CALENDAR
+// ACADEMIC CALENDAR (unchanged)
 // ───────────────────────────────────────────────────────────────────────────────
 export async function initAcademicCalendar(schoolId) {
   await initCentralCalendar();
@@ -530,17 +580,11 @@ export async function loadAcademicInfo() {
 export { adminOverrideCalendar, adminResetToAuto };
 
 // ───────────────────────────────────────────────────────────────────────────────
-// LOGO UPLOAD & SCHOOL INFO WITH CACHING AND RETRY
+// LOGO UPLOAD & SCHOOL INFO (unchanged)
 // ───────────────────────────────────────────────────────────────────────────────
 const CACHE_KEY = 'acadex_school_info';
-
-// ===== Logo compression rules =====
-// Only compress if the ORIGINAL file exceeds this size (KB).
-// Files already under this size are stored as-is, uncompressed.
 const LOGO_SIZE_THRESHOLD_KB = 500;
-// When compression kicks in, this is the target output size (KB).
 const LOGO_COMPRESSED_TARGET_KB = 200;
-// Max width used only when compressing (keeps compressed file small).
 const LOGO_MAX_WIDTH = 500;
 
 function getCachedSchoolInfo() {
@@ -608,8 +652,6 @@ async function loadSchoolInfoWithRetry() {
   }
 }
 
-// Reads a file straight to a base64 data URL, no resizing/re-encoding.
-// Used when the original file is already under the size threshold.
 function fileToBase64(file) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -619,8 +661,6 @@ function fileToBase64(file) {
   });
 }
 
-// Resizes + re-encodes as JPEG, stepping quality down until the base64
-// output is under the target size (or quality bottoms out at 0.1).
 async function compressImage(file, maxSizeKB = LOGO_COMPRESSED_TARGET_KB, maxWidth = LOGO_MAX_WIDTH) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -649,18 +689,14 @@ async function compressImage(file, maxSizeKB = LOGO_COMPRESSED_TARGET_KB, maxWid
   });
 }
 
-// Decides whether compression is needed based on the ORIGINAL file size,
-// then saves the result to schools/{schoolId}.logo as a base64 string.
 async function uploadSchoolLogo(schoolId, file) {
   try {
     const originalSizeKB = file.size / 1024;
     let finalImage;
 
     if (originalSizeKB > LOGO_SIZE_THRESHOLD_KB) {
-      // Over 500KB — must compress down to ~200KB before saving.
       finalImage = await compressImage(file, LOGO_COMPRESSED_TARGET_KB, LOGO_MAX_WIDTH);
     } else {
-      // Already under 500KB — save as-is, no compression needed.
       finalImage = await fileToBase64(file);
     }
 
@@ -715,26 +751,18 @@ async function getSchoolById(schoolId) {
   }
 }
 
-// ───────────────────────────────────────────────────────────────────────────────
-// LOGO UPLOAD – Click on the logo container (works on both desktop & mobile)
-// ───────────────────────────────────────────────────────────────────────────────
 export function setupLogoUpload() {
   const logoContainer = document.querySelector('.school-logo');
   const fileInput = document.getElementById('logoUploadInput');
   if (!logoContainer || !fileInput) return;
 
-  // Replace the container with a fresh clone to remove any old listeners.
   const newContainer = logoContainer.cloneNode(true);
   logoContainer.parentNode.replaceChild(newContainer, logoContainer);
   const freshContainer = document.querySelector('.school-logo');
   const freshFileInput = document.getElementById('logoUploadInput');
   if (!freshContainer || !freshFileInput) return;
 
-  // FIX: Prevent the input's own click from bubbling up to the container,
-  // which caused infinite recursion and prevented the file picker from opening.
-  freshFileInput.addEventListener('click', (e) => {
-    e.stopPropagation();
-  });
+  freshFileInput.addEventListener('click', (e) => { e.stopPropagation(); });
 
   freshContainer.addEventListener('click', (e) => {
     e.preventDefault();
@@ -814,15 +842,9 @@ export async function loadDashboardCounts() {
   }
 }
 
-// =========================================================================
-// 🆕 Centralised Admin Page Boot Function
-// =========================================================================
-
-/**
- * Initialises any admin page with shared setup.
- * @param {Function} pageInitFn - Optional page‑specific initialisation function (async)
- * @returns {Promise<Object>} - The result from protectAdminPage
- */
+// ───────────────────────────────────────────────────────────────────────────────
+// ADMIN PAGE BOOT (unchanged)
+// ───────────────────────────────────────────────────────────────────────────────
 export async function initAdminPage(pageInitFn) {
   const result = await protectAdminPage();
   if (!result) return null;
@@ -855,9 +877,6 @@ function setupAcademicCalendarDisplay() {
   });
 }
 
-// =========================================================================
-// 🆕 Re‑export calendar functions so they can be imported from admin.js
-// =========================================================================
 export {
   getAcademicCalendar,
   getCurrentSession,
