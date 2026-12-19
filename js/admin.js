@@ -1,8 +1,10 @@
 // admin.js - Admin dashboard with subscription UI (Paystack + WhatsApp)
 // FULLY INTEGRATED with Central Academic Calendar Engine
-// ADDED: offline caching, retry logic, fallback for school info, centralised admin page boot.
 // DUAL PRICING: per-band fee + pending display (Nursery/Primary ₦700, Secondary ₦1000 default,
 //               overridable per school via subscription doc). Counts derived from student.level.
+// FIX: isActive now uses `locked !== true` (not `=== false`) so legacy schools with
+//      `locked: undefined` are correctly treated as active — no more breakdown shown for
+//      active schools just because locked is missing.
 
 import { auth, db } from './firebase-config.js';
 import {
@@ -28,7 +30,6 @@ import { showNotification, handleError, showLoader, hideLoader, toast } from './
 import { showPageLoader, hidePageLoader } from './loading.js';
 import { initMobileMenu } from './menu.js';
 
-// ========== ACADEMIC CALENDAR IMPORTS ==========
 import {
   initAcademicCalendar as initCentralCalendar,
   getCurrentTerm,
@@ -40,7 +41,6 @@ import {
   getAcademicCalendar,
 } from './academic-calendar.js';
 import { syncAcademicCalendar, startPeriodicSync } from './calendar-sync.js';
-
 import { enforcePasswordChange } from './security.js';
 
 // ───────────────────────────────────────────────────────────────────────────────
@@ -93,7 +93,7 @@ export async function getCurrentSchoolId() {
 let calendarStopPeriodicSync = null;
 
 // ───────────────────────────────────────────────────────────────────────────────
-// ADMIN PAGE PROTECTION (unchanged)
+// ADMIN PAGE PROTECTION
 // ───────────────────────────────────────────────────────────────────────────────
 export async function protectAdminPage() {
   await waitForAuth();
@@ -168,7 +168,7 @@ export async function protectAdminPage() {
 }
 
 // ───────────────────────────────────────────────────────────────────────────────
-// LOGOUT (unchanged)
+// LOGOUT
 // ───────────────────────────────────────────────────────────────────────────────
 let logoutHandlersAttached = false;
 
@@ -211,7 +211,7 @@ export function setupLogout() {
 }
 
 // ───────────────────────────────────────────────────────────────────────────────
-// SUBSCRIPTION BANNERS (unchanged)
+// SUBSCRIPTION BANNERS
 // ───────────────────────────────────────────────────────────────────────────────
 function showSubscriptionExpiredBanner() {
   const existingBanner = document.getElementById('subscriptionExpiredBanner');
@@ -413,12 +413,12 @@ export function initSubscriptionUI(schoolId) {
 
     await alignSubscriptionEndDate(schoolId, sub);
 
-    // Compute band summary once and share with both display functions.
     const summary = await getBandSummary(schoolId, sub);
     await updateFeeDisplay(schoolId, sub, summary);
     await updatePendingExtraDisplay(schoolId, sub, summary);
 
-    const isActive = sub.status === 'active' && sub.locked === false;
+    // FIX: use `!== true` (not `=== false`) so `locked: undefined` is treated as active.
+    const isActive = sub.status === 'active' && sub.locked !== true;
     if (isActive) {
       hideSubscriptionExpiredBanner();
       hidePaymentBanner();
@@ -434,21 +434,25 @@ export function initSubscriptionUI(schoolId) {
 }
 
 // ───────────────────────────────────────────────────────────────────────────────
-// FEE DISPLAY — per-band
+// FEE DISPLAY
+// FIX: `locked !== true` (not `=== false`) — treats `locked: undefined` as active.
+//      When ACTIVE → only "✅ Subscription active" message (no per-band breakdown).
+//      When EXPIRED → per-band fee-due breakdown.
 // ───────────────────────────────────────────────────────────────────────────────
 async function updateFeeDisplay(schoolId, sub, summary = null) {
   const feeContainer = document.getElementById('subscriptionFeeContainer');
   if (!feeContainer) return;
   if (!summary) summary = await getBandSummary(schoolId, sub);
 
-  const isActive = sub.status === 'active' && sub.locked === false;
+  // FIX: `!== true` — matches updateSubscriptionBadge. Fixes active schools
+  //      with `locked: undefined` incorrectly showing the expired breakdown.
+  const isActive = sub.status === 'active' && sub.locked !== true;
   const flags    = await getBandStatusFlags(schoolId, sub);
 
-  const npPrice  = summary.nurseryPrimary.costPerStudent;
-  const secPrice = summary.secondary.costPerStudent;
-
   if (!isActive) {
-    // School expired → count active students (would-be-billed if renewed)
+    // Expired → show per-band fee-due breakdown
+    const npPrice  = summary.nurseryPrimary.costPerStudent;
+    const secPrice = summary.secondary.costPerStudent;
     const npCount  = summary.nurseryPrimary.active;
     const secCount = summary.secondary.active;
     const npFee    = npCount * npPrice;
@@ -465,13 +469,7 @@ async function updateFeeDisplay(schoolId, sub, summary = null) {
         <small>Your subscription has expired. Please renew to unlock all features.</small>
       </div>`;
   } else {
-    // School active → count covered students (billed)
-    const npCount  = summary.nurseryPrimary.covered;
-    const secCount = summary.secondary.covered;
-    const npFee    = npCount * npPrice;
-    const secFee   = secCount * secPrice;
-    const totalFee = npFee + secFee;
-
+    // Active → simple confirmation; NO per-band covered breakdown shown.
     let extraNote = '';
     if (!flags.nurseryPrimary || !flags.secondary) {
       const offBands = [];
@@ -479,15 +477,9 @@ async function updateFeeDisplay(schoolId, sub, summary = null) {
       if (!flags.secondary)      offBands.push('Secondary');
       extraNote = `<div style="margin-top:8px;color:#92400e;font-size:.88rem;">⚠️ ${offBands.join(', ')} access is currently suspended by the super-admin.</div>`;
     }
-
     feeContainer.innerHTML = `
       <div style="background:#dcfce7;border-left:4px solid #10b981;padding:12px 16px;border-radius:8px;margin:16px 0;">
         <strong>✅ Subscription active</strong>
-        <div style="margin-top:8px;">
-          <div>Nursery/Primary: ${npCount} covered × ₦${npPrice.toLocaleString()} = <strong>₦${npFee.toLocaleString()}</strong></div>
-          <div>Secondary: ${secCount} covered × ₦${secPrice.toLocaleString()} = <strong>₦${secFee.toLocaleString()}</strong></div>
-        </div>
-        <div style="margin-top:8px;font-weight:600;">Total: ₦${totalFee.toLocaleString()}</div>
         ${extraNote}
       </div>`;
   }
@@ -546,7 +538,7 @@ async function updatePendingExtraDisplay(schoolId, sub = null, summary = null) {
 }
 
 // ───────────────────────────────────────────────────────────────────────────────
-// ACADEMIC CALENDAR (unchanged)
+// ACADEMIC CALENDAR
 // ───────────────────────────────────────────────────────────────────────────────
 export async function initAcademicCalendar(schoolId) {
   await initCentralCalendar();
@@ -580,7 +572,7 @@ export async function loadAcademicInfo() {
 export { adminOverrideCalendar, adminResetToAuto };
 
 // ───────────────────────────────────────────────────────────────────────────────
-// LOGO UPLOAD & SCHOOL INFO (unchanged)
+// LOGO UPLOAD & SCHOOL INFO
 // ───────────────────────────────────────────────────────────────────────────────
 const CACHE_KEY = 'acadex_school_info';
 const LOGO_SIZE_THRESHOLD_KB = 500;
@@ -843,7 +835,7 @@ export async function loadDashboardCounts() {
 }
 
 // ───────────────────────────────────────────────────────────────────────────────
-// ADMIN PAGE BOOT (unchanged)
+// ADMIN PAGE BOOT
 // ───────────────────────────────────────────────────────────────────────────────
 export async function initAdminPage(pageInitFn) {
   const result = await protectAdminPage();
