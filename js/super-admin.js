@@ -1,16 +1,18 @@
 // super-admin.js - Super admin dashboard
 // DUAL PRICING + PER-BAND control:
-//   • Per-band columns (Nursery/Primary, Secondary) showing active student counts.
-//   • Per-band ON/OFF toggle writing bandStatus.<band>.active on the subscription doc.
-//   • "Pricing" button per school opens a modal to override costNurseryPrimary / costSecondary
-//     for that school. Blank/default values fall back to code defaults (₦700 / ₦1000).
-//   • Approve Extra modal is band-scoped (routes through plan.approveExtraStudents).
+//   • Per-band columns showing active student counts + ON/OFF toggle.
+//   • "Pricing" button per school → override costNurseryPrimary / costSecondary.
+//   • Approve Extra modal is band-scoped.
+// UPDATED: School activation (handleToggle) now marks ALL active students as
+//          subscriptionCovered:true so a freshly-activated school has zero pending.
+//          Students added AFTER activation start as subscriptionCovered:false
+//          (the legitimate extra-student flow) and stay pending until approved.
 // PRESERVED: school-level Activate/Suspend, search/filter, calendar sync, details modal,
 //            admin email, phone, plan, expiry column, existing styles.
 
 import { db, auth } from './firebase-config.js';
 import {
-  collection, getDocs, doc, getDoc, updateDoc, query, where
+  collection, getDocs, doc, getDoc, updateDoc, query, where, writeBatch
 } from 'https://www.gstatic.com/firebasejs/12.11.0/firebase-firestore.js';
 import { onAuthStateChanged } from 'https://www.gstatic.com/firebasejs/12.11.0/firebase-auth.js';
 import { showNotification, handleError, toast } from './error-handler.js';
@@ -38,7 +40,7 @@ const PLAN_FOR_ACTIVE  = 'premium';
 const PLAN_FOR_EXPIRED = 'freemium';
 
 // ───────────────────────────────────────────────────────────────────────────────
-// STYLES (injected once)
+// STYLES
 // ───────────────────────────────────────────────────────────────────────────────
 function injectBandStyles() {
   if (document.getElementById('band-toggle-styles')) return;
@@ -130,9 +132,6 @@ async function waitForCalendarReady() {
   });
 }
 
-// ───────────────────────────────────────────────────────────────────────────────
-// HEADER RENAME — map existing "Total/Active/Locked" headers to per-band labels
-// ───────────────────────────────────────────────────────────────────────────────
 function renameTableHeaders() {
   const tbody = document.getElementById('schoolsTableBody');
   if (!tbody) return;
@@ -155,7 +154,6 @@ function renameTableHeaders() {
     }
   });
 
-  // Fallback: index-based rename (columns 5, 6, 7 in a 10-column table)
   if (renamed === 0 && headers.length >= 10) {
     headers[5].textContent = 'Nursery/Primary';
     headers[6].textContent = 'Secondary';
@@ -348,12 +346,10 @@ function renderTable(schools) {
     const statusClass = status === 'active' ? 'active' : (status === 'expired' ? 'expired' : 'suspended');
     const buttonText = status === 'active' ? 'Suspend' : 'Activate';
 
-    // Per-band raw active flags
     const bandStatus = sub.bandStatus || {};
     const npBandOn  = bandStatus.nurseryPrimary?.active !== false;
     const secBandOn = bandStatus.secondary?.active      !== false;
 
-    // Expiry display
     let expiryDisplay = '—';
     if (sub.endDate) {
       expiryDisplay = new Date(sub.endDate.toDate ? sub.endDate.toDate() : sub.endDate).toLocaleDateString();
@@ -456,7 +452,6 @@ async function handleBandToggle(e) {
     }
 
     const newActive = !currentActive;
-    // Dot-notation write — preserves the other band and any other fields.
     await updateDoc(subRef, {
       [`bandStatus.${band}.active`]: newActive,
       lastUpdated: new Date()
@@ -472,7 +467,7 @@ async function handleBandToggle(e) {
 }
 
 // ───────────────────────────────────────────────────────────────────────────────
-// PRICING MODAL — per-school override for costNurseryPrimary / costSecondary
+// PRICING MODAL
 // ───────────────────────────────────────────────────────────────────────────────
 function ensurePricingModal() {
   let modal = document.getElementById('pricingModal');
@@ -645,7 +640,10 @@ async function openSchoolDetailsModal(schoolId) {
 }
 
 // ───────────────────────────────────────────────────────────────────────────────
-// SCHOOL-LEVEL ACTIVATE / SUSPEND (unchanged behaviour)
+// SCHOOL-LEVEL ACTIVATE / SUSPEND
+// UPDATED: Activation marks all active students as subscriptionCovered:true and
+//          refreshes band counts, so the school has zero pending after activation.
+//          Students added later stay pending until super-admin approves them.
 // ───────────────────────────────────────────────────────────────────────────────
 async function handleToggle(e) {
   const btn = e.currentTarget;
@@ -673,6 +671,31 @@ async function handleToggle(e) {
       });
       toast.success('School suspended successfully.');
     } else {
+      // ── STEP 1: Mark all ACTIVE students as covered ──
+      // (The school just paid for the term — no student in this school is pending.)
+      // Chunked batches (500-write limit).
+      const studentsSnap = await getDocs(
+        query(
+          collection(db, 'students'),
+          where('schoolId', '==', schoolId),
+          where('status', '==', 'active')
+        )
+      );
+      const toMarkRefs = [];
+      studentsSnap.forEach(docSnap => {
+        if (docSnap.data().subscriptionCovered !== true) {
+          toMarkRefs.push(docSnap.ref);
+        }
+      });
+      const CHUNK_SIZE = 450;
+      for (let i = 0; i < toMarkRefs.length; i += CHUNK_SIZE) {
+        const batch = writeBatch(db);
+        toMarkRefs.slice(i, i + CHUNK_SIZE).forEach(ref =>
+          batch.update(ref, { subscriptionCovered: true }));
+        await batch.commit();
+      }
+
+      // ── STEP 2: Update subscription doc ──
       const currentTerm = getCurrentTerm();
       const currentSession = getCurrentSession();
       const termDates = getTermDates();
@@ -696,6 +719,10 @@ async function handleToggle(e) {
         };
       }
       await updateDoc(subRef, updateData);
+
+      // ── STEP 3: Refresh derived band counts + totalAmount ──
+      await updateSubscriptionAmount(schoolId);
+
       toast.success('School activated. Subscription valid until end of current term.');
     }
     await loadDashboard();
@@ -763,7 +790,6 @@ async function openApproveModal(schoolId) {
     if (approveCount) approveCount.value = pending;
   };
 
-  // Auto-select the band with more pending students
   if ((school.secondaryPending || 0) > (school.nurseryPrimaryPending || 0)) {
     bandPicker.value = BAND_SECONDARY;
   } else {
@@ -809,7 +835,7 @@ async function openApproveModal(schoolId) {
 }
 
 // ───────────────────────────────────────────────────────────────────────────────
-// EVENT LISTENERS (unchanged)
+// EVENT LISTENERS
 // ───────────────────────────────────────────────────────────────────────────────
 document.getElementById('closeSchoolDetailsModal')?.addEventListener('click', () => {
   const modal = document.getElementById('schoolDetailsModal');
