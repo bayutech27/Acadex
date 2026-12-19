@@ -1,14 +1,10 @@
 // super-admin.js - Super admin dashboard
-// DUAL PRICING + PER-BAND control:
-//   • Per-band columns showing active student counts + ON/OFF toggle.
-//   • "Pricing" button per school → override costNurseryPrimary / costSecondary.
-//   • Approve Extra modal is band-scoped.
-// UPDATED: School activation (handleToggle) now marks ALL active students as
-//          subscriptionCovered:true so a freshly-activated school has zero pending.
-//          Students added AFTER activation start as subscriptionCovered:false
-//          (the legitimate extra-student flow) and stay pending until approved.
-// PRESERVED: school-level Activate/Suspend, search/filter, calendar sync, details modal,
-//            admin email, phone, plan, expiry column, existing styles.
+// DUAL PRICING + PER-BAND control.
+//
+// FIX: handleToggle activation branch fetches ALL school students and filters in memory,
+//      so legacy students missing `status` field are still marked subscriptionCovered:true.
+//      Previously used `where('status','==','active')` which excluded legacy students,
+//      leaving them permanently pending after activation.
 
 import { db, auth } from './firebase-config.js';
 import {
@@ -39,9 +35,6 @@ let loadTimeout = null;
 const PLAN_FOR_ACTIVE  = 'premium';
 const PLAN_FOR_EXPIRED = 'freemium';
 
-// ───────────────────────────────────────────────────────────────────────────────
-// STYLES
-// ───────────────────────────────────────────────────────────────────────────────
 function injectBandStyles() {
   if (document.getElementById('band-toggle-styles')) return;
   const style = document.createElement('style');
@@ -266,17 +259,14 @@ async function loadSchools() {
     for (const schoolDoc of schoolsSnap.docs) {
       const school = { id: schoolDoc.id, ...schoolDoc.data() };
 
-      // Admin email
       const adminQuery = query(collection(db, 'users'), where('schoolId', '==', school.id), where('role', '==', 'admin'));
       const adminSnap = await getDocs(adminQuery);
       school.adminEmail = adminSnap.empty ? '—' : adminSnap.docs[0].data().email;
 
-      // Subscription
       const subRef = doc(db, 'schools', school.id, 'subscription', 'current');
       const subSnap = await getDoc(subRef);
       school.subscription = subSnap.exists() ? subSnap.data() : null;
 
-      // Students — one query, bucketed by band in memory
       const studentsSnap = await getDocs(query(collection(db, 'students'), where('schoolId', '==', school.id)));
       school.totalStudents = studentsSnap.size;
 
@@ -641,9 +631,10 @@ async function openSchoolDetailsModal(schoolId) {
 
 // ───────────────────────────────────────────────────────────────────────────────
 // SCHOOL-LEVEL ACTIVATE / SUSPEND
-// UPDATED: Activation marks all active students as subscriptionCovered:true and
-//          refreshes band counts, so the school has zero pending after activation.
-//          Students added later stay pending until super-admin approves them.
+// FIX: activation marks ALL active students as covered — fetches ALL school
+//      students and filters in memory so legacy students (missing `status`) are
+//      included. After activation, pending = 0. Students added later become
+//      pending until super-admin approves via Approve Extra.
 // ───────────────────────────────────────────────────────────────────────────────
 async function handleToggle(e) {
   const btn = e.currentTarget;
@@ -672,18 +663,16 @@ async function handleToggle(e) {
       toast.success('School suspended successfully.');
     } else {
       // ── STEP 1: Mark all ACTIVE students as covered ──
-      // (The school just paid for the term — no student in this school is pending.)
-      // Chunked batches (500-write limit).
+      // FIX: fetch ALL school students, filter in memory — handles legacy students
+      //      missing `status` field (treated as active).
       const studentsSnap = await getDocs(
-        query(
-          collection(db, 'students'),
-          where('schoolId', '==', schoolId),
-          where('status', '==', 'active')
-        )
+        query(collection(db, 'students'), where('schoolId', '==', schoolId))
       );
       const toMarkRefs = [];
       studentsSnap.forEach(docSnap => {
-        if (docSnap.data().subscriptionCovered !== true) {
+        const data = docSnap.data();
+        const isActive = (data.status || 'active') === 'active';
+        if (isActive && data.subscriptionCovered !== true) {
           toMarkRefs.push(docSnap.ref);
         }
       });
